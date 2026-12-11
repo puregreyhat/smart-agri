@@ -1059,3 +1059,6 @@ class _HardwareItem extends StatelessWidget {
     ),
   );
 }
+
+
+
