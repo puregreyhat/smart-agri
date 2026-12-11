@@ -2366,3 +2366,5 @@ class _BarPainter extends CustomPainter {
   bool shouldRepaint(covariant _BarPainter oldDelegate) =>
       oldDelegate.values != values;
 }
+
+
