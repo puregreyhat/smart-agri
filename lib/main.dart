@@ -5,30 +5,23 @@ import 'package:flutter/material.dart';
 
 import 'demo_page.dart';
 import 'farm_data.dart';
-import 'local_secrets.dart';
+import 'farm_history.dart';
 import 'mqtt_farm_service.dart';
 import 'weather_service.dart';
 
 void main() => runApp(const SmartAgriApp());
 
+bool _fieldCurrent(FarmSnapshot data, String field) =>
+    data.hasTelemetry && !data.telemetryErrors.contains(field);
+
 FarmService createFarmService() {
   const environmentHost = String.fromEnvironment('MQTT_HOST');
   const environmentUsername = String.fromEnvironment('MQTT_USERNAME');
   const environmentPassword = String.fromEnvironment('MQTT_PASSWORD');
-  final host = environmentHost.isEmpty
-      ? '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud'
-      : environmentHost;
-  final username = environmentUsername.isEmpty
-      ? localMqttUsername
-      : environmentUsername;
-  final password = environmentPassword.isEmpty
-      ? localMqttPassword
-      : environmentPassword;
-  if (username.isEmpty || password.isEmpty) return DemoFarmService();
   return MqttFarmService(
-    host: host,
-    username: username,
-    password: password,
+    host: environmentHost.isEmpty ? waterTraceHost : environmentHost,
+    username: environmentUsername,
+    password: environmentPassword,
   );
 }
 
@@ -100,8 +93,15 @@ class FarmShell extends StatefulWidget {
 class _FarmShellState extends State<FarmShell> {
   AppPage page = AppPage.home;
   FarmSnapshot? data;
-  bool automatic = true;
   bool changingPump = false;
+  bool historyAvailable = false;
+  bool stale = false;
+  Timer? staleTimer;
+  final historyStore = FarmHistoryStore();
+  Future<void>? historyOpen;
+  List<Map<String, Object?>> readings = const [];
+  List<Map<String, Object?>> events = const [];
+  FarmSnapshot? previousSnapshot;
   bool weatherLoading = true;
   LocalWeather? localWeather;
   String? weatherError;
@@ -117,11 +117,16 @@ class _FarmShellState extends State<FarmShell> {
   @override
   void initState() {
     super.initState();
-    subscription = widget.service.updates.listen((value) {
-      if (mounted) setState(() => data = value);
-    });
-    widget.service.read().then((value) {
-      if (mounted) setState(() => data = value);
+    subscription = widget.service.updates.listen(_acceptSnapshot);
+    widget.service.read().then(_acceptSnapshot);
+    if (widget.service.persistHistory) historyOpen = _openHistory();
+    staleTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!mounted) return;
+      final updatedAt = data?.lastUpdated;
+      final isStale =
+          updatedAt != null &&
+          DateTime.now().difference(updatedAt) > const Duration(seconds: 6);
+      if (stale != isStale) setState(() => stale = isStale);
     });
     loadWeather();
   }
@@ -129,27 +134,280 @@ class _FarmShellState extends State<FarmShell> {
   @override
   void dispose() {
     subscription?.cancel();
+    staleTimer?.cancel();
     widget.service.close();
+    historyStore.close();
     super.dispose();
   }
 
-  Future<void> togglePump() async {
-    if (data == null || changingPump) return;
-    setState(() => changingPump = true);
-    final next = await widget.service.setPump(!data!.pumpOn);
+  Future<void> _openHistory() async {
+    try {
+      await historyStore.open();
+      if (!mounted) return;
+      setState(() => historyAvailable = historyStore.supported);
+      await _reloadHistory();
+    } on Object {
+      if (mounted) setState(() => historyAvailable = false);
+    }
+  }
+
+  Future<void> _reloadHistory() async {
+    if (!historyStore.supported) return;
+    try {
+      final loaded = await Future.wait([
+        historyStore.recentReadings(limit: 100),
+        historyStore.recentEvents(limit: 100),
+      ]);
+      if (mounted) {
+        setState(() {
+          readings = loaded[0];
+          events = loaded[1];
+        });
+      }
+    } on Object {
+      if (mounted) setState(() => historyAvailable = false);
+    }
+  }
+
+  void _acceptSnapshot(FarmSnapshot value) {
     if (!mounted) return;
+    final previous = previousSnapshot;
+    previousSnapshot = value;
     setState(() {
-      data = next;
-      changingPump = false;
+      data = value;
+      stale =
+          value.lastUpdated != null &&
+          DateTime.now().difference(value.lastUpdated!) >
+              const Duration(seconds: 6);
     });
+    if ((value.connectionMessage?.startsWith('Invalid telemetry') ?? false) &&
+        previous?.connectionMessage != value.connectionMessage) {
+      _saveEvent(
+        'sensor',
+        'Invalid sensor telemetry',
+        'HiveMQ delivered a malformed JSON packet; previous readings were retained.',
+      );
+    }
+    if (!value.hasTelemetry) {
+      if (previous?.connected == true && !value.connected) {
+        _saveEvent(
+          'connection',
+          'MQTT disconnected',
+          value.connectionMessage ?? 'Connection to HiveMQ was lost.',
+        );
+      }
+      return;
+    }
+    if (previous == null || value.lastUpdated != previous.lastUpdated) {
+      historyOpen
+          ?.then((_) async {
+            if (historyStore.supported) {
+              await historyStore.recordTelemetry(value);
+              await _reloadHistory();
+            }
+          })
+          .catchError((_) {});
+    }
+    if (previous == null) return;
+    final newlyInvalid = value.telemetryErrors
+        .where((field) => !previous.telemetryErrors.contains(field))
+        .toList();
+    if (newlyInvalid.isNotEmpty) {
+      _saveEvent(
+        'sensor',
+        'Invalid sensor telemetry',
+        'Missing or invalid fields: ${newlyInvalid.join(', ')}. Previous valid values were retained where available.',
+      );
+    }
+    if (previous.connected && !value.connected) {
+      _saveEvent(
+        'connection',
+        'MQTT disconnected',
+        value.connectionMessage ?? 'Connection to HiveMQ was lost.',
+      );
+    }
+    if (!previous.connected && value.connected) {
+      _saveEvent(
+        'connection',
+        'MQTT reconnected',
+        'ESP32 telemetry connection restored.',
+      );
+    }
+    if (previous.pump1On != value.pump1On) {
+      final state = value.pump1On ? 'started' : 'stopped';
+      _saveEvent(
+        value.manualMode ? 'pump' : 'irrigation',
+        value.manualMode
+            ? 'Pump 1 ${value.pump1On ? 'ON' : 'OFF'}'
+            : 'Automatic irrigation $state · Pump 1',
+        'Confirmed by ESP32 telemetry.',
+      );
+    }
+    if (previous.pump2On != value.pump2On) {
+      final state = value.pump2On ? 'started' : 'stopped';
+      _saveEvent(
+        value.manualMode ? 'pump' : 'irrigation',
+        value.manualMode
+            ? 'Pump 2 ${value.pump2On ? 'ON' : 'OFF'}'
+            : 'Automatic irrigation $state · Pump 2',
+        'Confirmed by ESP32 telemetry.',
+      );
+    }
+    if (previous.manualMode != value.manualMode) {
+      _saveEvent(
+        'mode',
+        value.manualMode ? 'Manual mode enabled' : 'Automatic mode enabled',
+        'Mode confirmed by ESP32 telemetry.',
+      );
+    }
+    if (previous.safeToRun && !value.safeToRun) {
+      _saveEvent(
+        'safety',
+        'Irrigation safety lock activated',
+        'The firmware reports that irrigation is blocked.',
+      );
+    }
+    if (!previous.safeToRun && value.safeToRun) {
+      _saveEvent(
+        'safety',
+        'Water safety restored',
+        'The firmware reports irrigation can run.',
+      );
+    }
+    if (previous.raining != value.raining) {
+      _saveEvent(
+        'rain',
+        value.raining ? 'Rain detected' : 'Rain stopped',
+        'Rain state reported by the ESP32. Rain does not currently inhibit irrigation in the supplied firmware.',
+      );
+    }
+    if (!previous.autoLock1 && value.autoLock1) {
+      _saveEvent(
+        'safety',
+        'Pump 1 automatic runtime limit reached',
+        'Firmware automatic lock is active.',
+      );
+    }
+    if (!previous.autoLock2 && value.autoLock2) {
+      _saveEvent(
+        'safety',
+        'Pump 2 automatic runtime limit reached',
+        'Firmware automatic lock is active.',
+      );
+    }
+  }
+
+  void _saveEvent(String type, String title, String details) {
+    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    setState(
+      () => events = [
+        {
+          'event_type': type,
+          'title': title,
+          'details': details,
+          'timestamp_ms': timestamp,
+        },
+        ...events,
+      ].take(100).toList(),
+    );
+    historyOpen
+        ?.then((_) async {
+          if (historyStore.supported) {
+            await historyStore.recordEvent(type, title, details);
+            await _reloadHistory();
+          }
+        })
+        .catchError((_) {});
+  }
+
+  Future<void> _sendPump(int pump) async {
+    if (data == null || changingPump) return;
+    if (!data!.connected || stale) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Pump controls require a current MQTT connection.'),
+        ),
+      );
+      return;
+    }
+    setState(() => changingPump = true);
+    final running = pump == 1 ? !data!.pump1On : !data!.pump2On;
+    final sent = await widget.service.setPump(pump, running);
+    if (!mounted) return;
+    setState(() => changingPump = false);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          next.pumpOn ? 'Shared pump started' : 'Shared pump stopped',
+          sent
+              ? 'Pump $pump command sent. Waiting for hardware status.'
+              : 'Pump command not sent. Check the MQTT connection.',
         ),
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  Future<void> _sendMode(bool manual) async {
+    if (data == null || !data!.connected || stale) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Mode controls require a current MQTT connection.'),
+        ),
+      );
+      return;
+    }
+    final sent = await widget.service.setMode(manual);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          sent
+              ? 'Mode command sent. Waiting for telemetry confirmation.'
+              : 'Mode command not sent. Check the MQTT connection.',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _emergencyStop() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Stop both pumps?'),
+        content: const Text('Send an emergency stop command to the ESP32 now?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Stop both pumps'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    final sent = await widget.service.emergencyStop();
+    if (sent) {
+      _saveEvent(
+        'emergency',
+        'Emergency stop requested',
+        'Waiting for pump OFF confirmation from ESP32 telemetry.',
+      );
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            sent
+                ? 'Emergency stop sent. Waiting for pump status.'
+                : 'Emergency stop not sent. MQTT is disconnected.',
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> loadWeather() async {
@@ -211,9 +469,19 @@ class _FarmShellState extends State<FarmShell> {
                   title: const Brand(compact: true),
                   actions: [
                     StatusPill(
-                      label: snapshot.connected ? 'MQTT live' : 'Demo',
+                      label: !snapshot.hasTelemetry
+                          ? (snapshot.connectionMessage == null
+                                ? 'Waiting for ESP32'
+                                : 'Offline')
+                          : stale
+                          ? 'Stale data'
+                          : snapshot.connected
+                          ? 'MQTT live'
+                          : 'Offline',
                       color: snapshot.connected
-                          ? const Color(0xFF15966A)
+                          ? stale
+                                ? const Color(0xFFF59E0B)
+                                : const Color(0xFF15966A)
                           : const Color(0xFFF59E0B),
                     ),
                     const SizedBox(width: 12),
@@ -272,13 +540,18 @@ class _FarmShellState extends State<FarmShell> {
   Widget buildPage(FarmSnapshot snapshot) => switch (page) {
     AppPage.home => HomePage(
       data: snapshot,
-      onPump: togglePump,
+      onPump: _sendPump,
       busy: changingPump,
+      onEmergency: _emergencyStop,
+      stale: stale,
     ),
     AppPage.dashboard => DashboardPage(
       data: snapshot,
-      onPump: togglePump,
+      onPump: _sendPump,
       busy: changingPump,
+      onEmergency: _emergencyStop,
+      stale: stale,
+      readings: readings,
       weather: localWeather,
       weatherLoading: weatherLoading,
       weatherError: weatherError,
@@ -288,16 +561,34 @@ class _FarmShellState extends State<FarmShell> {
     AppPage.live => LiveDataPage(data: snapshot),
     AppPage.irrigation => IrrigationPage(
       data: snapshot,
-      automatic: automatic,
-      onMode: (value) => setState(() => automatic = value),
-      onPump: togglePump,
+      automatic: !snapshot.manualMode,
+      onMode: _sendMode,
+      onPump: _sendPump,
       busy: changingPump,
+      onEmergency: _emergencyStop,
+      stale: stale,
     ),
-    AppPage.weather => WeatherPage(data: snapshot),
-    AppPage.analytics => AnalyticsPage(data: snapshot),
+    AppPage.weather => WeatherPage(
+      data: snapshot,
+      weather: localWeather,
+      loading: weatherLoading,
+      error: weatherError,
+      onRefresh: loadWeather,
+    ),
+    AppPage.analytics => AnalyticsPage(
+      data: snapshot,
+      readings: readings,
+      events: events,
+      historyAvailable: historyAvailable,
+      historyStore: historyStore,
+    ),
     AppPage.crops => CropsPage(data: snapshot),
-    AppPage.alerts => const AlertsPage(),
-    AppPage.settings => const SettingsPage(),
+    AppPage.alerts => AlertsPage(
+      data: snapshot,
+      events: events,
+      historyAvailable: historyAvailable,
+    ),
+    AppPage.settings => SettingsPage(data: snapshot),
   };
 }
 
@@ -418,10 +709,14 @@ class HomePage extends StatelessWidget {
     required this.data,
     required this.onPump,
     required this.busy,
+    required this.onEmergency,
+    required this.stale,
   });
   final FarmSnapshot data;
-  final VoidCallback onPump;
+  final ValueChanged<int> onPump;
   final bool busy;
+  final VoidCallback onEmergency;
+  final bool stale;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -432,6 +727,29 @@ class HomePage extends StatelessWidget {
         subtitle: 'Here is what your farm needs today.',
       ),
       const SizedBox(height: 24),
+      if (!data.hasTelemetry || !data.connected || stale)
+        InfoBanner(
+          icon: Icons.cloud_off_rounded,
+          title: !data.hasTelemetry
+              ? 'Waiting for ESP32 readings'
+              : stale
+              ? 'Sensor readings are stale'
+              : 'MQTT disconnected',
+          text:
+              data.connectionMessage ??
+              (stale
+                  ? 'Last telemetry was received ${data.lastUpdated == null ? 'unknown time' : _age(data.lastUpdated!)} ago. Pump controls are disabled while disconnected.'
+                  : 'No live sensor data is available. Previous values are not shown as current.'),
+        ),
+      if (data.telemetryErrors.isNotEmpty)
+        InfoBanner(
+          icon: Icons.sensors_off_rounded,
+          title: 'Some sensor fields are invalid',
+          text:
+              'Latest packet missing or invalid: ${data.telemetryErrors.join(', ')}. Previous valid values are retained and marked as unavailable in Live data.',
+        ),
+      if (!data.hasTelemetry || !data.connected || stale)
+        const SizedBox(height: 18),
       LayoutBuilder(
         builder: (context, box) {
           final wide = box.maxWidth >= 760;
@@ -442,9 +760,7 @@ class HomePage extends StatelessWidget {
               ExpandedIf(
                 enabled: wide,
                 flex: 3,
-                child: RecommendationCard(
-                  rainProbability: data.rainProbability,
-                ),
+                child: RecommendationCard(data: data),
               ),
               SizedBox(width: wide ? 18 : 0, height: wide ? 0 : 18),
               ExpandedIf(
@@ -462,13 +778,27 @@ class HomePage extends StatelessWidget {
           return ResponsiveGrid(
             columns: box.maxWidth >= 760 ? 2 : 1,
             children: data.zones
-                .map((zone) => ZoneSummary(zone: zone))
+                .asMap()
+                .entries
+                .map(
+                  (entry) => ZoneSummary(
+                    zone: entry.value,
+                    pumpOn: entry.key == 0 ? data.pump1On : data.pump2On,
+                  ),
+                )
                 .toList(),
           );
         },
       ),
       const SizedBox(height: 20),
-      PumpCard(data: data, onPump: onPump, busy: busy, simple: true),
+      PumpCard(
+        data: data,
+        onPump: onPump,
+        busy: busy,
+        simple: true,
+        onEmergency: onEmergency,
+        stale: stale,
+      ),
     ],
   );
 }
@@ -483,10 +813,16 @@ class DashboardPage extends StatelessWidget {
     required this.weatherLoading,
     required this.weatherError,
     required this.onWeatherRefresh,
+    required this.onEmergency,
+    required this.stale,
+    required this.readings,
   });
   final FarmSnapshot data;
-  final VoidCallback onPump;
+  final ValueChanged<int> onPump;
   final bool busy;
+  final VoidCallback onEmergency;
+  final bool stale;
+  final List<Map<String, Object?>> readings;
   final LocalWeather? weather;
   final bool weatherLoading;
   final String? weatherError;
@@ -500,6 +836,18 @@ class DashboardPage extends StatelessWidget {
         title: 'Dashboard',
         subtitle: 'Detailed farm performance and sensor telemetry.',
       ),
+      if (!data.connected || stale)
+        InfoBanner(
+          icon: Icons.cloud_off_rounded,
+          title: stale ? 'Telemetry is stale' : 'MQTT disconnected',
+          text: data.connectionMessage ?? 'Values below are the last readings received; pump commands are disabled until fresh telemetry returns.',
+        ),
+      if (data.telemetryErrors.isNotEmpty)
+        InfoBanner(
+          icon: Icons.sensors_off_rounded,
+          title: 'Some sensor values are unavailable',
+          text: data.telemetryErrors.join(', '),
+        ),
       const SizedBox(height: 20),
       LocationWeatherCard(
         weather: weather,
@@ -514,29 +862,45 @@ class DashboardPage extends StatelessWidget {
           MetricCard(
             icon: Icons.thermostat_rounded,
             label: 'Temperature',
-            value: '${data.temperature.toStringAsFixed(0)}°C',
-            note: 'DHT22 · normal',
+            value: _fieldCurrent(data, 'temperature') && !data.dhtError
+                ? '${data.temperature.toStringAsFixed(1)}°C'
+                : '—',
+            note: 'DHT22 · ESP32',
             color: const Color(0xFFF97316),
           ),
           MetricCard(
             icon: Icons.water_rounded,
             label: 'Humidity',
-            value: '${data.humidity.toStringAsFixed(1)}%',
-            note: 'DHT22 · comfortable',
+            value: _fieldCurrent(data, 'humidity') && !data.dhtError
+                ? '${data.humidity.toStringAsFixed(1)}%'
+                : '—',
+            note: 'DHT22 · ESP32',
             color: const Color(0xFF0EA5E9),
           ),
           MetricCard(
             icon: Icons.cloud_rounded,
-            label: 'Rain probability',
-            value: '${data.rainProbability}%',
-            note: 'Within 8 hours',
+            label: 'Rain detection',
+            value: _fieldCurrent(data, 'rainDetected')
+                ? (data.raining ? 'Detected' : 'No rain')
+                : '—',
+            note: _fieldCurrent(data, 'rainPercent')
+                ? '${data.rainPercent}% sensor reading'
+                : 'Rain percentage unavailable',
             color: const Color(0xFF6366F1),
           ),
           MetricCard(
             icon: Icons.battery_4_bar_rounded,
             label: 'Tank level',
-            value: '${data.tankLevel}%',
-            note: 'Sufficient',
+            value: _fieldCurrent(data, 'waterLevel')
+                ? '${data.tankLevel}%'
+                : '—',
+            note: !_fieldCurrent(data, 'waterLevel')
+                ? 'Awaiting ESP32'
+                : !_fieldCurrent(data, 'safeToRun')
+                ? 'Safety status unavailable'
+                : data.safeToRun
+                ? 'Firmware safe'
+                : 'Irrigation blocked',
             color: const Color(0xFF15966A),
           ),
         ],
@@ -553,10 +917,21 @@ class DashboardPage extends StatelessWidget {
                 enabled: wide,
                 flex: 3,
                 child: ChartCard(
-                  title: 'Soil moisture · last 24 hours',
-                  child: TrendChart(
-                    seriesA: [68, 64, 66, 59, 57, 44, 34, 32],
-                    seriesB: [60, 58, 55, 53, 48, 46, 43, 41],
+                  title: 'Soil moisture',
+                  child: Column(
+                    children: data.zones
+                        .map(
+                          (zone) => ListTile(
+                            title: Text(zone.name),
+                            subtitle: LinearProgressIndicator(
+                              value: zone.live ? zone.moisture / 100 : null,
+                            ),
+                            trailing: Text(
+                              zone.live ? '${zone.moisture}%' : 'No reading',
+                            ),
+                          ),
+                        )
+                        .toList(),
                   ),
                 ),
               ),
@@ -564,7 +939,13 @@ class DashboardPage extends StatelessWidget {
               ExpandedIf(
                 enabled: wide,
                 flex: 2,
-                child: PumpCard(data: data, onPump: onPump, busy: busy),
+                child: PumpCard(
+                  data: data,
+                  onPump: onPump,
+                  busy: busy,
+                  onEmergency: onEmergency,
+                  stale: stale,
+                ),
               ),
             ],
           );
@@ -581,8 +962,44 @@ class DashboardPage extends StatelessWidget {
               ExpandedIf(
                 enabled: wide,
                 child: ChartCard(
-                  title: 'Water use · last 7 days',
-                  child: BarChart(values: [2.5, 4, 3.2, 5.1, 2.8, 3.5, 3.2]),
+                  title: 'Water flow · recent readings',
+                  child: data.hasTelemetry
+                      ? Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              '${data.flowRate.toStringAsFixed(2)} L/min',
+                              style: const TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            Text(
+                              '${data.deliveredToday.toStringAsFixed(3)} L total',
+                            ),
+                            const SizedBox(height: 10),
+                            if (readings.isNotEmpty)
+                              SizedBox(
+                                height: 70,
+                                child: BarChart(
+                                  values: readings.reversed
+                                      .take(20)
+                                      .map(
+                                        (row) => (row['total_litres'] as num)
+                                            .toDouble(),
+                                      )
+                                      .toList(),
+                                ),
+                              )
+                            else
+                              const Text(
+                                'Flow history will appear after SQLite is ready.',
+                              ),
+                          ],
+                        )
+                      : const Center(
+                          child: Text('Waiting for live flow readings'),
+                        ),
                 ),
               ),
               SizedBox(width: wide ? 18 : 0, height: wide ? 0 : 18),
@@ -595,7 +1012,11 @@ class DashboardPage extends StatelessWidget {
         },
       ),
       const SizedBox(height: 18),
-      const WeeklyPlan(),
+      const InfoBanner(
+        icon: Icons.info_outline_rounded,
+        title: 'Priority allocation pending',
+        text: 'The ESP32 currently controls each pump independently. Zone prioritization and tank-volume allocation are not operational.',
+      ),
     ],
   );
 }
@@ -827,6 +1248,22 @@ IconData _weatherIcon(int code) => switch (code) {
   _ => Icons.cloud_queue_rounded,
 };
 
+IconData _eventIcon(String type) => switch (type) {
+  'connection' => Icons.cloud_sync_rounded,
+  'pump' || 'irrigation' => Icons.power_rounded,
+  'mode' => Icons.tune_rounded,
+  'rain' => Icons.umbrella_rounded,
+  'emergency' || 'safety' => Icons.warning_amber_rounded,
+  _ => Icons.sensors_rounded,
+};
+
+String _age(DateTime value) {
+  final seconds = DateTime.now().difference(value).inSeconds.abs();
+  if (seconds < 60) return '$seconds s';
+  if (seconds < 3600) return '${seconds ~/ 60} min';
+  return '${seconds ~/ 3600} h';
+}
+
 class ZonesPage extends StatelessWidget {
   const ZonesPage({super.key, required this.data});
   final FarmSnapshot data;
@@ -837,18 +1274,27 @@ class ZonesPage extends StatelessWidget {
     children: [
       const PageHeading(
         title: 'Zones',
-        subtitle: 'Two crop areas monitored by one shared pump.',
+        subtitle: 'Two independent soil sensors and pump zones reported by the ESP32.',
       ),
       const SizedBox(height: 20),
       ResponsiveGrid(
         columns: MediaQuery.sizeOf(context).width >= 850 ? 2 : 1,
-        children: data.zones.map((zone) => ZoneDetailCard(zone: zone)).toList(),
+        children: data.zones
+            .asMap()
+            .entries
+            .map(
+              (entry) => ZoneDetailCard(
+                zone: entry.value,
+                pumpOn: entry.key == 0 ? data.pump1On : data.pump2On,
+              ),
+            )
+            .toList(),
       ),
       const SizedBox(height: 18),
       const InfoBanner(
         icon: Icons.info_outline_rounded,
-        title: 'Shared irrigation line',
-        text: 'Starting the pump sends water to both zones. Recommendations remain separate so the prototype can compare crop requirements.',
+        title: 'Priority allocation pending',
+        text: 'Current firmware runs each pump independently from its soil threshold. Priority ranking and tank-volume allocation are not implemented.',
       ),
     ],
   );
@@ -862,50 +1308,124 @@ class LiveDataPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final readings = [
       (
-        'Zone 1 moisture',
-        '${data.zones[0].moisture}%',
+        'Water level',
+        _fieldCurrent(data, 'waterLevel') ? '${data.tankLevel}%' : '—',
+        Icons.water_rounded,
+        const Color(0xFF15966A),
+      ),
+      (
+        'Zone 1 soil moisture',
+        _fieldCurrent(data, 'soilMoisture1')
+            ? '${data.zones[0].moisture}%'
+            : '—',
         Icons.grass_rounded,
         const Color(0xFF15966A),
       ),
       (
-        'Soil raw (GPIO 1)',
-        '${data.soilRaw} ADC',
-        Icons.memory_rounded,
-        const Color(0xFF64756F),
+        'Zone 2 soil moisture',
+        _fieldCurrent(data, 'soilMoisture2')
+            ? '${data.zones[1].moisture}%'
+            : '—',
+        Icons.grass_rounded,
+        const Color(0xFF0EA5E9),
       ),
       (
         'Temperature',
-        '${data.temperature.toStringAsFixed(0)}°C',
+        _fieldCurrent(data, 'temperature') && !data.dhtError
+            ? '${data.temperature.toStringAsFixed(1)}°C'
+            : '—',
         Icons.thermostat_rounded,
         const Color(0xFFF97316),
       ),
       (
         'Humidity',
-        '${data.humidity.toStringAsFixed(1)}%',
+        _fieldCurrent(data, 'humidity') && !data.dhtError
+            ? '${data.humidity.toStringAsFixed(1)}%'
+            : '—',
         Icons.water_rounded,
         const Color(0xFF0EA5E9),
       ),
       (
-        'Rain sensor (GPIO 3)',
-        data.raining ? 'WET / RAIN' : 'DRY / NO RAIN',
+        'Rain',
+        _fieldCurrent(data, 'rainDetected')
+            ? (data.raining ? 'Detected' : 'Not detected')
+            : '—',
         Icons.cloud_rounded,
         const Color(0xFF6366F1),
       ),
       (
-        'Water level (GPIO 2)',
-        '${data.waterLevelRaw} ADC',
-        Icons.battery_4_bar_rounded,
-        const Color(0xFF15966A),
+        'Rain percentage',
+        _fieldCurrent(data, 'rainPercent') ? '${data.rainPercent}%' : '—',
+        Icons.umbrella_rounded,
+        const Color(0xFF6366F1),
       ),
       (
-        'Flow pulses (GPIO 21)',
-        '${data.flowPulses} / ${data.sampleIntervalMs / 1000}s',
+        'Flow rate',
+        _fieldCurrent(data, 'flowRate')
+            ? '${data.flowRate.toStringAsFixed(2)} L/min'
+            : '—',
         Icons.speed_rounded,
         const Color(0xFF0891B2),
       ),
       (
-        'Data source',
-        data.connected ? 'HiveMQ live' : 'Demo values',
+        'Total water',
+        _fieldCurrent(data, 'totalLitres')
+            ? '${data.deliveredToday.toStringAsFixed(3)} L'
+            : '—',
+        Icons.opacity_rounded,
+        const Color(0xFF0891B2),
+      ),
+      (
+        'Pump 1 · Zone 1',
+        _fieldCurrent(data, 'pump1')
+            ? data.pump1On
+                  ? 'ON'
+                  : 'OFF'
+            : '—',
+        Icons.power_rounded,
+        const Color(0xFF15966A),
+      ),
+      (
+        'Pump 2 · Zone 2',
+        _fieldCurrent(data, 'pump2')
+            ? data.pump2On
+                  ? 'ON'
+                  : 'OFF'
+            : '—',
+        Icons.power_rounded,
+        const Color(0xFF15966A),
+      ),
+      (
+        'Control mode',
+        _fieldCurrent(data, 'manualMode')
+            ? data.manualMode
+                  ? 'Manual'
+                  : 'Automatic'
+            : '—',
+        Icons.tune_rounded,
+        const Color(0xFF087A55),
+      ),
+      (
+        'Water safety',
+        _fieldCurrent(data, 'safeToRun')
+            ? data.safeToRun
+                  ? 'Safe'
+                  : 'Blocked'
+            : '—',
+        Icons.health_and_safety_rounded,
+        const Color(0xFFF59E0B),
+      ),
+      (
+        'Automatic locks',
+        _fieldCurrent(data, 'autoLock1') && _fieldCurrent(data, 'autoLock2')
+            ? 'P1 ${data.autoLock1 ? 'ON' : 'OFF'} · P2 ${data.autoLock2 ? 'ON' : 'OFF'}'
+            : '—',
+        Icons.lock_rounded,
+        const Color(0xFF64756F),
+      ),
+      (
+        'MQTT',
+        data.connected ? 'Connected' : 'Disconnected',
         Icons.cloud_sync_rounded,
         data.connected ? const Color(0xFF15966A) : const Color(0xFFF59E0B),
       ),
@@ -917,7 +1437,8 @@ class LiveDataPage extends StatelessWidget {
           title: 'Live sensor data',
           subtitle: data.connected
               ? 'ESP32-S3 telemetry received through HiveMQ.'
-              : 'Demo values matching the ESP32-S3 telemetry fields.',
+              : data.connectionMessage ??
+                    'No live ESP32 telemetry is currently available.',
         ),
         const SizedBox(height: 20),
         ResponsiveGrid(
@@ -928,18 +1449,29 @@ class LiveDataPage extends StatelessWidget {
                   icon: reading.$3,
                   label: reading.$1,
                   value: reading.$2,
-                  note: data.connected ? 'MQTT update' : 'Prototype demo',
+                  note: data.connected
+                      ? (data.lastUpdated == null
+                            ? 'MQTT'
+                            : 'Updated ${_age(data.lastUpdated!)} ago')
+                      : 'Offline · last reading retained',
                   color: reading.$4,
                 ),
               )
               .toList(),
         ),
         const SizedBox(height: 20),
-        const InfoBanner(
-          icon: Icons.tune_rounded,
-          title: 'Flow calibration required',
-          text: 'The ESP sends pulse counts every 2.5 seconds. Convert them to L/min only after measuring the pulses produced by one known litre.',
-        ),
+        if (data.dhtError)
+          const InfoBanner(
+            icon: Icons.warning_amber_rounded,
+            title: 'DHT22 reading error',
+            text: 'Temperature or humidity was null in the latest telemetry packet.',
+          ),
+        if (data.telemetryErrors.isNotEmpty)
+          InfoBanner(
+            icon: Icons.sensors_off_rounded,
+            title: 'Invalid telemetry fields',
+            text: data.telemetryErrors.join(', '),
+          ),
       ],
     );
   }
@@ -953,12 +1485,16 @@ class IrrigationPage extends StatelessWidget {
     required this.onMode,
     required this.onPump,
     required this.busy,
+    required this.onEmergency,
+    required this.stale,
   });
   final FarmSnapshot data;
   final bool automatic;
   final ValueChanged<bool> onMode;
-  final VoidCallback onPump;
+  final ValueChanged<int> onPump;
   final bool busy;
+  final VoidCallback onEmergency;
+  final bool stale;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -966,10 +1502,18 @@ class IrrigationPage extends StatelessWidget {
     children: [
       const PageHeading(
         title: 'Irrigation control',
-        subtitle: 'One shared pump, protected by tank and weather checks.',
+        subtitle:
+            'Two ESP32-controlled pumps with live safety and mode status.',
       ),
       const SizedBox(height: 20),
-      RecommendationCard(rainProbability: data.rainProbability),
+      if (_fieldCurrent(data, 'rainDetected') && data.raining)
+        const InfoBanner(
+          icon: Icons.umbrella_rounded,
+          title: 'Rain detected',
+          text: 'The ESP32 reports rain. The supplied firmware does not currently stop irrigation because of rain.',
+        ),
+      if (_fieldCurrent(data, 'rainDetected') && data.raining)
+        const SizedBox(height: 18),
       const SizedBox(height: 18),
       LayoutBuilder(
         builder: (context, box) {
@@ -985,7 +1529,8 @@ class IrrigationPage extends StatelessWidget {
                   data: data,
                   onPump: onPump,
                   busy: busy,
-                  modeControl: false,
+                  onEmergency: onEmergency,
+                  stale: stale,
                 ),
               ),
               SizedBox(width: wide ? 18 : 0, height: wide ? 0 : 18),
@@ -1018,13 +1563,20 @@ class IrrigationPage extends StatelessWidget {
                           ),
                         ],
                         selected: {automatic},
-                        onSelectionChanged: (values) => onMode(values.first),
+                        onSelectionChanged:
+                            data.connected &&
+                                !stale &&
+                                _fieldCurrent(data, 'manualMode')
+                            ? (values) => onMode(values.first)
+                            : null,
+                        // Mode is always read back from telemetry; the selector
+                        // does not optimistically change on publish.
                       ),
                       const SizedBox(height: 18),
                       Text(
                         automatic
-                            ? 'Weather and sensor rules decide when watering is safe.'
-                            : 'You control the pump; safety checks still remain active.',
+                            ? 'Firmware starts below 25% soil moisture, stops at 60%, and limits each automatic run to 60 seconds.'
+                            : 'Manual pump commands control each zone independently. ESP32 water-level safety remains active.',
                         style: const TextStyle(
                           color: Color(0xFF5F716A),
                           height: 1.5,
@@ -1044,55 +1596,91 @@ class IrrigationPage extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Today’s water plan',
+              'Tank safety',
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+            ),
+            const SizedBox(height: 10),
+            DetailRow(
+              label: 'Tank level',
+              value: _fieldCurrent(data, 'waterLevel')
+                  ? '${data.tankLevel}%'
+                  : 'No valid telemetry',
+            ),
+            DetailRow(
+              label: 'Firmware state',
+              value: !_fieldCurrent(data, 'safeToRun')
+                  ? 'Unknown'
+                  : data.safeToRun
+                  ? 'Safe to run'
+                  : 'Irrigation blocked',
+            ),
+            DetailRow(label: 'Firmware threshold', value: '1% minimum'),
+            const Text(
+              'Project requirement is 20%. The supplied firmware uses 1%; update and verify the firmware threshold before treating 20% as active protection.',
+              style: TextStyle(color: Color(0xFF9A5B00), height: 1.4),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Zone allocation',
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+            ),
+            const SizedBox(height: 10),
+            for (var i = 0; i < data.zones.length; i++)
+              DetailRow(
+                label: 'Zone ${i + 1} demand / pump',
+                value:
+                    '${data.zones[i].live ? '${data.zones[i].moisture}%' : '—'} / ${i == 0
+                        ? data.pump1On
+                              ? 'Pump ON'
+                              : 'Pump OFF'
+                        : data.pump2On
+                        ? 'Pump ON'
+                        : 'Pump OFF'}',
+              ),
+            const Text(
+              'Priority ranking and tank-volume allocation are not implemented by this firmware.',
+              style: TextStyle(color: Color(0xFF667870)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Firmware irrigation thresholds',
               style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
             ),
             const SizedBox(height: 16),
-            ...data.zones.map(
-              (zone) => Padding(
-                padding: const EdgeInsets.only(bottom: 14),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      backgroundColor: Color(zone.colorValue)
-                          .withValues(alpha: .12),
-                      child: Icon(
-                        Icons.eco_rounded,
-                        color: Color(zone.colorValue),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        '${zone.name} · ${zone.crop}',
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    Text(
-                      '${zone.litresNeeded} L',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 18,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+            const DetailRow(
+              label: 'Start watering below soil moisture',
+              value: '25%',
             ),
-            const Divider(),
-            const Row(
-              children: [
-                Icon(Icons.schedule_rounded),
-                SizedBox(width: 10),
-                Expanded(child: Text('Recheck weather at 6:00 PM')),
-                Text(
-                  'Delayed',
-                  style: TextStyle(
-                    color: Color(0xFFF59E0B),
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
+            const DetailRow(
+              label: 'Stop watering at soil moisture',
+              value: '60%',
+            ),
+            const DetailRow(
+              label: 'Maximum automatic run',
+              value: '60 seconds per pump',
+            ),
+            DetailRow(
+              label: 'Runtime safety lock',
+              value:
+                  'Zone 1 ${data.autoLock1 ? 'active' : 'clear'} · Zone 2 ${data.autoLock2 ? 'active' : 'clear'}',
+            ),
+            const Text(
+              'ESP32 firmware makes irrigation decisions. The application only displays telemetry and sends user commands.',
+              style: TextStyle(color: Color(0xFF667870)),
             ),
           ],
         ),
@@ -1102,168 +1690,323 @@ class IrrigationPage extends StatelessWidget {
 }
 
 class WeatherPage extends StatelessWidget {
-  const WeatherPage({super.key, required this.data});
+  const WeatherPage({
+    super.key,
+    required this.data,
+    required this.weather,
+    required this.loading,
+    required this.error,
+    required this.onRefresh,
+  });
   final FarmSnapshot data;
+  final LocalWeather? weather;
+  final bool loading;
+  final String? error;
+  final VoidCallback onRefresh;
 
   @override
   Widget build(BuildContext context) {
-    const hours = [
-      ('Now', Icons.wb_sunny_rounded, '28°', '0%'),
-      ('4h', Icons.wb_sunny_rounded, '31°', '10%'),
-      ('8h', Icons.cloud_rounded, '26°', '78%'),
-      ('12h', Icons.thunderstorm_rounded, '24°', '80%'),
-      ('18h', Icons.cloud_rounded, '23°', '45%'),
-      ('24h', Icons.nights_stay_rounded, '22°', '20%'),
-    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const PageHeading(
-          title: 'Weather forecast',
-          subtitle: 'Pune, Maharashtra · configured prototype location.',
+          title: 'Weather & rain',
+          subtitle:
+              'External forecast and ESP32 rain sensor are shown separately.',
         ),
         const SizedBox(height: 20),
-        WeatherNow(data: data),
+        LocationWeatherCard(
+          weather: weather,
+          loading: loading,
+          error: error,
+          onRefresh: onRefresh,
+        ),
         const SizedBox(height: 18),
         AppCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Next 24 hours',
+                'ESP32 rain sensor',
                 style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
               ),
-              const SizedBox(height: 18),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: hours
-                      .map(
-                        (hour) => SizedBox(
-                          width: 120,
-                          child: Column(
-                            children: [
-                              Text(
-                                hour.$1,
-                                style: const TextStyle(
-                                  color: Color(0xFF667870),
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-                              Icon(
-                                hour.$2,
-                                color: hour.$4 == '78%' || hour.$4 == '80%'
-                                    ? const Color(0xFF4F79E7)
-                                    : const Color(0xFFF6B81A),
-                                size: 32,
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                hour.$3,
-                                style: const TextStyle(
-                                  fontSize: 22,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                              Text(
-                                '${hour.$4} rain',
-                                style: const TextStyle(
-                                  color: Color(0xFF667870),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                      .toList(),
-                ),
+              const SizedBox(height: 12),
+              DetailRow(
+                label: 'Detection',
+                value: _fieldCurrent(data, 'rainDetected')
+                    ? data.raining
+                          ? 'Rain detected'
+                          : 'No rain'
+                    : 'No telemetry',
+              ),
+              DetailRow(
+                label: 'Rain percentage',
+                value: _fieldCurrent(data, 'rainPercent')
+                    ? '${data.rainPercent}%'
+                    : '—',
+              ),
+              const Text(
+                'Rain data is displayed for awareness. Current firmware does not inhibit irrigation based on rainfall.',
+                style: TextStyle(color: Color(0xFF667870)),
               ),
             ],
           ),
         ),
         const SizedBox(height: 18),
-        const InfoBanner(
-          icon: Icons.schedule_rounded,
-          title: 'Rain delay active',
-          text: 'The next irrigation check is scheduled after the high-probability rain window. Estimated saving: 1.3 L.',
-        ),
       ],
     );
   }
 }
 
-class AnalyticsPage extends StatelessWidget {
-  const AnalyticsPage({super.key, required this.data});
+class AnalyticsPage extends StatefulWidget {
+  const AnalyticsPage({
+    super.key,
+    required this.data,
+    required this.readings,
+    required this.events,
+    required this.historyAvailable,
+    required this.historyStore,
+  });
   final FarmSnapshot data;
+  final List<Map<String, Object?>> readings;
+  final List<Map<String, Object?>> events;
+  final bool historyAvailable;
+  final FarmHistoryStore historyStore;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      const PageHeading(
-        title: 'Analytics',
-        subtitle: 'Water use, moisture loss and estimated savings.',
-      ),
-      const SizedBox(height: 20),
-      ResponsiveGrid(
-        columns: MediaQuery.sizeOf(context).width > 900 ? 3 : 1,
-        children: [
-          const MetricCard(
-            icon: Icons.water_drop_rounded,
-            label: 'Water saved',
-            value: '32%',
-            note: 'vs. fixed schedule',
-            color: Color(0xFF15966A),
+  State<AnalyticsPage> createState() => _AnalyticsPageState();
+}
+
+class _AnalyticsPageState extends State<AnalyticsPage> {
+  int days = 1;
+  bool loading = false;
+  List<Map<String, Object?>> rows = const [];
+  List<Map<String, Object?>> historyEvents = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    if (!widget.historyAvailable) return;
+    setState(() => loading = true);
+    final from = DateTime.now().subtract(Duration(days: days));
+    try {
+      final results = await Future.wait([
+        widget.historyStore.readingsSince(from),
+        widget.historyStore.eventsSince(from),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        rows = results[0];
+        historyEvents = results[1];
+        loading = false;
+      });
+    } on Object {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final soil1 = rows.map((row) => (row['soil_1'] as num).toDouble()).toList();
+    final soil2 = rows.map((row) => (row['soil_2'] as num).toDouble()).toList();
+    final litres = rows
+        .map((row) => (row['total_litres'] as num).toDouble())
+        .toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const PageHeading(
+          title: 'Analytics & history',
+          subtitle: 'Persistent sensor, flow and irrigation records stored on this device.',
+        ),
+        const SizedBox(height: 18),
+        ResponsiveGrid(
+          columns: MediaQuery.sizeOf(context).width > 900 ? 3 : 1,
+          children: [
+            MetricCard(
+              icon: Icons.speed_rounded,
+              label: 'Current flow',
+              value: _fieldCurrent(widget.data, 'flowRate')
+                  ? '${widget.data.flowRate.toStringAsFixed(2)} L/min'
+                  : '—',
+              note: 'ESP32 measurement',
+              color: const Color(0xFF0891B2),
+            ),
+            MetricCard(
+              icon: Icons.opacity_rounded,
+              label: 'Total water',
+              value: _fieldCurrent(widget.data, 'totalLitres')
+                  ? '${widget.data.deliveredToday.toStringAsFixed(3)} L'
+                  : '—',
+              note: 'ESP32 flow total',
+              color: const Color(0xFF0EA5E9),
+            ),
+            MetricCard(
+              icon: Icons.water_rounded,
+              label: 'Available water',
+              value: _fieldCurrent(widget.data, 'waterLevel')
+                  ? '${widget.data.tankLevel}%'
+                  : '—',
+              note:
+                  _fieldCurrent(widget.data, 'safeToRun') &&
+                      !widget.data.safeToRun
+                  ? 'Firmware blocks irrigation'
+                  : 'Tank level telemetry',
+              color: const Color(0xFF15966A),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'History range',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+            SegmentedButton<int>(
+              segments: const [
+                ButtonSegment(value: 1, label: Text('24h')),
+                ButtonSegment(value: 7, label: Text('7d')),
+                ButtonSegment(value: 30, label: Text('30d')),
+              ],
+              selected: {days},
+              onSelectionChanged: (v) {
+                setState(() => days = v.first);
+                _load();
+              },
+            ),
+            IconButton(
+              onPressed: _load,
+              tooltip: 'Refresh history',
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+        if (!widget.historyAvailable)
+          const InfoBanner(
+            icon: Icons.storage_rounded,
+            title: 'SQLite history unavailable',
+            text: 'Persistent SQLite is enabled on Android, iOS, macOS, Windows and Linux. This web build currently has no SQLite browser storage adapter.',
           ),
-          MetricCard(
-            icon: Icons.opacity_rounded,
-            label: 'Used today',
-            value: '${data.deliveredToday} L',
-            note:
-                '${(data.dailyBudget - data.deliveredToday).toStringAsFixed(1)} L remaining',
-            color: const Color(0xFF0EA5E9),
-          ),
-          const MetricCard(
-            icon: Icons.currency_rupee_rounded,
-            label: 'Estimated saving',
-            value: '₹84',
-            note: 'This month',
-            color: Color(0xFFF59E0B),
-          ),
-        ],
-      ),
-      const SizedBox(height: 18),
-      LayoutBuilder(
-        builder: (context, box) {
-          final wide = box.maxWidth >= 800;
-          return Flex(
-            direction: wide ? Axis.horizontal : Axis.vertical,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ExpandedIf(
-                enabled: wide,
-                child: ChartCard(
-                  title: 'Moisture loss',
-                  child: TrendChart(
-                    seriesA: [68, 66, 59, 55, 47, 40, 35, 32],
-                    seriesB: [61, 59, 56, 52, 48, 45, 43, 41],
+        const SizedBox(height: 12),
+        LayoutBuilder(
+          builder: (context, box) {
+            final wide = box.maxWidth >= 850;
+            return Flex(
+              direction: wide ? Axis.horizontal : Axis.vertical,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ExpandedIf(
+                  enabled: wide,
+                  child: ChartCard(
+                    title: 'Soil moisture · stored readings',
+                    child: rows.length >= 2
+                        ? TrendChart(seriesA: soil1, seriesB: soil2)
+                        : const Center(
+                            child: Text(
+                              'No sensor history for this period yet.',
+                            ),
+                          ),
                   ),
                 ),
-              ),
-              SizedBox(width: wide ? 18 : 0, height: wide ? 0 : 18),
-              ExpandedIf(
-                enabled: wide,
-                child: ChartCard(
-                  title: 'Daily water use',
-                  child: BarChart(values: [2.4, 4.8, 3.1, 5.5, 2.8, 4.1, 3.2]),
+                SizedBox(width: wide ? 18 : 0, height: wide ? 0 : 18),
+                ExpandedIf(
+                  enabled: wide,
+                  child: ChartCard(
+                    title: 'Total litres · ESP32 readings',
+                    child: litres.isNotEmpty
+                        ? BarChart(values: litres)
+                        : const Center(
+                            child: Text('No flow history for this period yet.'),
+                          ),
+                  ),
                 ),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 18),
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Sensor history',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 18,
+                      ),
+                    ),
+                  ),
+                  if (loading)
+                    const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                ],
               ),
+              const SizedBox(height: 8),
+              if (rows.isEmpty)
+                const Text(
+                  'Readings will appear here after MQTT telemetry is received.',
+                ),
+              for (final row in rows.reversed.take(30))
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '${DateTime.fromMillisecondsSinceEpoch(row['timestamp_ms'] as int).toLocal()}',
+                  ),
+                  subtitle: Text(
+                    'Tank ${row['water_level']}% · Soil ${row['soil_1']}% / ${row['soil_2']}% · Flow ${(row['flow_rate'] as num).toStringAsFixed(2)} L/min · ${(row['total_litres'] as num).toStringAsFixed(3)} L',
+                  ),
+                  trailing: Text(
+                    'P1 ${row['pump_1'] == 1 ? 'ON' : 'OFF'}\nP2 ${row['pump_2'] == 1 ? 'ON' : 'OFF'}',
+                  ),
+                ),
             ],
-          );
-        },
-      ),
-    ],
-  );
+          ),
+        ),
+        const SizedBox(height: 18),
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Irrigation and safety events',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+              ),
+              if (historyEvents.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 10),
+                  child: Text(
+                    'Pump changes, mode changes and safety events appear here when telemetry confirms them.',
+                  ),
+                ),
+              for (final event in historyEvents)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(event['title'] as String),
+                  subtitle: Text(
+                    '${DateTime.fromMillisecondsSinceEpoch(event['timestamp_ms'] as int).toLocal()} · ${event['details']}',
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class CropsPage extends StatelessWidget {
@@ -1319,14 +2062,16 @@ class CropsPage extends StatelessWidget {
                     ),
                     const SizedBox(height: 22),
                     DetailRow(
-                      label: 'Target moisture',
-                      value: '${zone.target}%',
+                      label: 'Automatic start threshold',
+                      value: 'Below ${zone.target}%',
                     ),
-                    const DetailRow(label: 'Growth stage', value: 'Vegetative'),
-                    const DetailRow(label: 'Soil type', value: 'Loam'),
+                    const DetailRow(
+                      label: 'Automatic stop threshold',
+                      value: 'At or above 60%',
+                    ),
                     DetailRow(
-                      label: 'Current need',
-                      value: '${zone.litresNeeded} L',
+                      label: 'Current moisture',
+                      value: zone.live ? '${zone.moisture}%' : 'No reading',
                     ),
                   ],
                 ),
@@ -1339,70 +2084,100 @@ class CropsPage extends StatelessWidget {
 }
 
 class AlertsPage extends StatelessWidget {
-  const AlertsPage({super.key});
+  const AlertsPage({
+    super.key,
+    required this.data,
+    required this.events,
+    required this.historyAvailable,
+  });
+  final FarmSnapshot data;
+  final List<Map<String, Object?>> events;
+  final bool historyAvailable;
 
   @override
   Widget build(BuildContext context) {
-    const alerts = [
-      (
-        Icons.cloud_rounded,
-        'Rain delay enabled',
-        'Irrigation moved beyond the 8-hour rain window.',
-        Color(0xFF4F79E7),
-        'Now',
-      ),
-      (
-        Icons.water_drop_rounded,
-        'Zone 1 moisture is low',
-        '32% measured; target is 45%.',
-        Color(0xFFF59E0B),
-        '10 min',
-      ),
-      (
-        Icons.check_circle_rounded,
-        'All sensors online',
-        'Last reading received successfully.',
-        Color(0xFF15966A),
-        '18 min',
-      ),
-      (
-        Icons.power_rounded,
-        'Irrigation completed',
-        '1.2 L delivered through the shared line.',
-        Color(0xFF15966A),
-        'Yesterday',
-      ),
-    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const PageHeading(
           title: 'Alerts',
-          subtitle: 'Conditions that need attention or explain a decision.',
+          subtitle: 'Live safety state and persisted hardware events.',
         ),
         const SizedBox(height: 20),
+        if (!data.connected)
+          const InfoBanner(
+            icon: Icons.cloud_off_rounded,
+            title: 'MQTT disconnected',
+            text: 'Pump commands are disabled until the ESP32 connection is restored.',
+          ),
+        if (_fieldCurrent(data, 'safeToRun') && !data.safeToRun)
+          const InfoBanner(
+            icon: Icons.warning_amber_rounded,
+            title: 'Low water · irrigation blocked',
+            text: 'The ESP32 telemetry reports safeToRun=false; pumps should remain off.',
+          ),
+        if (_fieldCurrent(data, 'waterLevel') &&
+            _fieldCurrent(data, 'safeToRun') &&
+            data.tankLevel < 20 &&
+            data.safeToRun)
+          const InfoBanner(
+            icon: Icons.info_outline_rounded,
+            title: '20% tank threshold mismatch',
+            text: 'The tank is below 20%, but the firmware still reports safeToRun. Firmware currently uses a 1% minimum.',
+          ),
+        if (_fieldCurrent(data, 'rainDetected') && data.raining)
+          const InfoBanner(
+            icon: Icons.umbrella_rounded,
+            title: 'Rain detected',
+            text: 'Rain detection is reported, but the supplied firmware does not inhibit irrigation for rain.',
+          ),
+        if (data.dhtError)
+          const InfoBanner(
+            icon: Icons.sensors_off_rounded,
+            title: 'DHT22 reading error',
+            text: 'Temperature or humidity was null in the latest telemetry.',
+          ),
+        if (!historyAvailable)
+          const InfoBanner(
+            icon: Icons.storage_rounded,
+            title: 'Local history unavailable',
+            text: 'SQLite is not available on this app platform.',
+          ),
+        const SizedBox(height: 12),
         AppCard(
           child: Column(
-            children: alerts
-                .map(
-                  (alert) => ListTile(
-                    contentPadding: const EdgeInsets.symmetric(vertical: 7),
-                    leading: CircleAvatar(
-                      backgroundColor: alert.$4.withValues(alpha: .12),
-                      child: Icon(alert.$1, color: alert.$4),
+            children: events.isEmpty
+                ? const [
+                    ListTile(
+                      title: Text('No events recorded yet'),
+                      subtitle: Text(
+                        'Confirmed pump, mode, safety and connection changes will appear here.',
+                      ),
                     ),
-                    title: Text(
-                      alert.$2,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text(alert.$3),
-                    trailing: Text(
-                      alert.$5,
-                      style: const TextStyle(color: Color(0xFF667870)),
-                    ),
-                  ),
-                )
-                .toList(),
+                  ]
+                : events
+                      .map(
+                        (event) => ListTile(
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 7,
+                          ),
+                          leading: CircleAvatar(
+                            backgroundColor: const Color(0xFFE1F3EB),
+                            child: Icon(
+                              _eventIcon(event['event_type'] as String),
+                              color: const Color(0xFF087A55),
+                            ),
+                          ),
+                          title: Text(
+                            event['title'] as String,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            '${event['details']}\n${DateTime.fromMillisecondsSinceEpoch(event['timestamp_ms'] as int).toLocal()}',
+                          ),
+                        ),
+                      )
+                      .toList(),
           ),
         ),
       ],
@@ -1410,148 +2185,61 @@ class AlertsPage extends StatelessWidget {
   }
 }
 
-class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key});
-
-  @override
-  State<SettingsPage> createState() => _SettingsPageState();
-}
-
-class _SettingsPageState extends State<SettingsPage> {
-  bool telegram = true;
-  bool rainDelay = true;
-  bool lowTank = true;
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key, required this.data});
+  final FarmSnapshot data;
 
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       const PageHeading(
-        title: 'Settings',
-        subtitle: 'Prototype preferences and future connection points.',
+        title: 'Settings & integration',
+        subtitle: 'Live broker status and firmware behavior; credentials are never displayed.',
       ),
       const SizedBox(height: 20),
       AppCard(
         child: Column(
           children: [
-            const ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.location_on_rounded),
-              title: Text(
-                'Farm location',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: Text('Pune, Maharashtra'),
-              trailing: Icon(Icons.chevron_right_rounded),
+            DetailRow(label: 'MQTT broker', value: waterTraceHost),
+            DetailRow(label: 'TLS port', value: '8883'),
+            DetailRow(
+              label: 'Telemetry topic',
+              value: waterTraceTelemetryTopic,
             ),
-            const Divider(),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: telegram,
-              onChanged: (value) => setState(() => telegram = value),
-              title: const Text(
-                'Telegram alerts',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: const Text('Notify important irrigation events'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: rainDelay,
-              onChanged: (value) => setState(() => rainDelay = value),
-              title: const Text(
-                'Automatic rain delay',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: const Text('Postpone watering when rain is likely'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: lowTank,
-              onChanged: (value) => setState(() => lowTank = value),
-              title: const Text(
-                'Low-tank protection',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: const Text('Prevent dry running'),
+            DetailRow(label: 'Command topic', value: waterTraceCommandTopic),
+            DetailRow(
+              label: 'Connection',
+              value: data.connected ? 'Connected' : 'Disconnected',
             ),
           ],
         ),
       ),
       const SizedBox(height: 18),
       const InfoBanner(
-        icon: Icons.memory_rounded,
-        title: 'ESP32 connection',
-        text: 'Demo data is active. Replace DemoFarmService when the ESP32 endpoint is ready.',
+        icon: Icons.warning_amber_rounded,
+        title: 'Tank threshold mismatch',
+        text: 'Required project threshold: 20%. Supplied firmware threshold: 1%. The application reports the firmware state and does not claim 20% protection.',
+      ),
+      const SizedBox(height: 14),
+      const InfoBanner(
+        icon: Icons.umbrella_rounded,
+        title: 'Rain delay not implemented',
+        text: 'The rain sensor is monitored, but firmware automatic irrigation does not currently use rain to block watering.',
+      ),
+      const SizedBox(height: 14),
+      const InfoBanner(
+        icon: Icons.alt_route_rounded,
+        title: 'Priority allocation pending',
+        text: 'Firmware needs a priority and tank-volume allocation algorithm before application status can report this as operational.',
+      ),
+      const SizedBox(height: 14),
+      const InfoBanner(
+        icon: Icons.storage_rounded,
+        title: 'Local history',
+        text: 'SQLite stores telemetry and event history locally on native app platforms. Records remain available while the ESP32 is offline.',
       ),
     ],
-  );
-}
-
-class WeeklyPlan extends StatelessWidget {
-  const WeeklyPlan({super.key});
-
-  @override
-  Widget build(BuildContext context) => AppCard(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Weekly irrigation plan',
-          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
-        ),
-        const SizedBox(height: 16),
-        const SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              PlanDay(day: 'Mon', litres: '0 L', rain: true),
-              PlanDay(day: 'Tue', litres: '1.4 L'),
-              PlanDay(day: 'Wed', litres: '1.0 L'),
-              PlanDay(day: 'Thu', litres: '0 L', rain: true),
-              PlanDay(day: 'Fri', litres: '1.6 L'),
-              PlanDay(day: 'Sat', litres: '1.2 L'),
-              PlanDay(day: 'Sun', litres: '0.8 L'),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
-}
-
-class PlanDay extends StatelessWidget {
-  const PlanDay({
-    super.key,
-    required this.day,
-    required this.litres,
-    this.rain = false,
-  });
-  final String day;
-  final String litres;
-  final bool rain;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    width: 115,
-    margin: const EdgeInsets.only(right: 10),
-    padding: const EdgeInsets.all(14),
-    decoration: BoxDecoration(
-      color: rain ? const Color(0xFFEAF2FF) : const Color(0xFFF4F8F6),
-      borderRadius: BorderRadius.circular(14),
-    ),
-    child: Column(
-      children: [
-        Text(day, style: const TextStyle(fontWeight: FontWeight.w800)),
-        const SizedBox(height: 8),
-        Icon(
-          rain ? Icons.cloud_rounded : Icons.water_drop_rounded,
-          color: rain ? const Color(0xFF4F79E7) : const Color(0xFF15966A),
-        ),
-        const SizedBox(height: 6),
-        Text(litres),
-      ],
-    ),
   );
 }
 
@@ -1605,8 +2293,8 @@ class AppCard extends StatelessWidget {
 }
 
 class RecommendationCard extends StatelessWidget {
-  const RecommendationCard({super.key, required this.rainProbability});
-  final int rainProbability;
+  const RecommendationCard({super.key, required this.data});
+  final FarmSnapshot data;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -1634,7 +2322,7 @@ class RecommendationCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'SMART RECOMMENDATION',
+                'ESP32 RAIN SENSOR',
                 style: TextStyle(
                   color: Color(0xFFA7E7CF),
                   fontWeight: FontWeight.w800,
@@ -1643,8 +2331,10 @@ class RecommendationCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 5),
-              const Text(
-                'Delay irrigation',
+              Text(
+                _fieldCurrent(data, 'rainDetected')
+                    ? (data.raining ? 'Rain detected' : 'No rain detected')
+                    : 'Waiting for readings',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 24,
@@ -1653,7 +2343,9 @@ class RecommendationCard extends StatelessWidget {
               ),
               const SizedBox(height: 5),
               Text(
-                '$rainProbability% rain probability in 8 hours · save about 1.3 L',
+                _fieldCurrent(data, 'rainPercent')
+                    ? '${data.rainPercent}% rain sensor reading. Rain does not currently inhibit irrigation in firmware.'
+                    : 'Rain state and percentage appear here when telemetry arrives.',
                 style: const TextStyle(color: Color(0xFFD8F1E7), height: 1.35),
               ),
             ],
@@ -1679,14 +2371,18 @@ class WeatherNow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '${data.temperature.toStringAsFixed(0)}°C',
+                _fieldCurrent(data, 'temperature') && !data.dhtError
+                    ? '${data.temperature.toStringAsFixed(1)}°C'
+                    : '—',
                 style: const TextStyle(
                   fontSize: 30,
                   fontWeight: FontWeight.w900,
                 ),
               ),
-              const Text(
-                'Partly cloudy · Pune',
+              Text(
+                _fieldCurrent(data, 'humidity') && !data.dhtError
+                    ? 'DHT22 · ESP32'
+                    : 'DHT22 reading unavailable',
                 style: TextStyle(color: Color(0xFF64756F)),
               ),
             ],
@@ -1696,12 +2392,16 @@ class WeatherNow extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             Text(
-              '${data.humidity.toStringAsFixed(1)}% humidity',
+              _fieldCurrent(data, 'humidity') && !data.dhtError
+                  ? '${data.humidity.toStringAsFixed(1)}% humidity'
+                  : '— humidity',
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 6),
             Text(
-              '${data.rainProbability}% rain',
+              _fieldCurrent(data, 'flowRate')
+                  ? '${data.rainPercent}% rain sensor'
+                  : '— rain sensor',
               style: const TextStyle(
                 color: Color(0xFF4F79E7),
                 fontWeight: FontWeight.w700,
@@ -1715,18 +2415,20 @@ class WeatherNow extends StatelessWidget {
 }
 
 class ZoneSummary extends StatelessWidget {
-  const ZoneSummary({super.key, required this.zone});
+  const ZoneSummary({super.key, required this.zone, required this.pumpOn});
   final ZoneData zone;
+  final bool pumpOn;
 
   @override
   Widget build(BuildContext context) => AppCard(
     child: Row(
       children: [
-        MoistureRing(
-          value: zone.moisture,
-          color: Color(zone.colorValue),
-          size: 82,
-        ),
+        if (zone.live)
+          MoistureRing(
+            value: zone.moisture,
+            color: Color(zone.colorValue),
+            size: 82,
+          ),
         const SizedBox(width: 18),
         Expanded(
           child: Column(
@@ -1741,19 +2443,21 @@ class ZoneSummary extends StatelessWidget {
               ),
               const SizedBox(height: 5),
               StatusPill(
-                label: zone.live ? 'Live' : 'Demo only',
+                label: zone.live ? 'Live sensor' : 'No reading',
                 color: zone.live
                     ? const Color(0xFF15966A)
                     : const Color(0xFFF59E0B),
               ),
               const SizedBox(height: 7),
               Text(
-                'Target ${zone.target}% · needs ${zone.litresNeeded} L',
+                zone.live
+                    ? 'Starts below 25% · Pump ${pumpOn ? 'ON' : 'OFF'}'
+                    : 'Starts below 25% · Pump ${pumpOn ? 'ON' : 'OFF'}',
                 style: const TextStyle(color: Color(0xFF64756F)),
               ),
               const SizedBox(height: 10),
               LinearProgressIndicator(
-                value: zone.moisture / 100,
+                value: zone.live ? zone.moisture / 100 : null,
                 minHeight: 7,
                 borderRadius: BorderRadius.circular(8),
                 color: Color(zone.colorValue),
@@ -1768,8 +2472,9 @@ class ZoneSummary extends StatelessWidget {
 }
 
 class ZoneDetailCard extends StatelessWidget {
-  const ZoneDetailCard({super.key, required this.zone});
+  const ZoneDetailCard({super.key, required this.zone, required this.pumpOn});
   final ZoneData zone;
+  final bool pumpOn;
 
   @override
   Widget build(BuildContext context) => AppCard(
@@ -1793,7 +2498,7 @@ class ZoneDetailCard extends StatelessWidget {
               ),
             ),
             StatusPill(
-              label: zone.live ? 'Live sensor' : 'Demo only',
+              label: zone.live ? 'Live sensor' : 'No reading',
               color: zone.live
                   ? const Color(0xFF15966A)
                   : const Color(0xFFF59E0B),
@@ -1812,12 +2517,16 @@ class ZoneDetailCard extends StatelessWidget {
             Expanded(
               child: Column(
                 children: [
-                  DetailRow(label: 'Target moisture', value: '${zone.target}%'),
                   DetailRow(
-                    label: 'Water needed',
-                    value: '${zone.litresNeeded} L',
+                    label: 'Current moisture',
+                    value: zone.live ? '${zone.moisture}%' : 'No reading',
                   ),
-                  const DetailRow(label: 'Soil', value: 'Loam'),
+                  const DetailRow(label: 'Automatic start', value: 'Below 25%'),
+                  const DetailRow(
+                    label: 'Automatic stop',
+                    value: 'At or above 60%',
+                  ),
+                  DetailRow(label: 'Pump status', value: pumpOn ? 'ON' : 'OFF'),
                 ],
               ),
             ),
@@ -1825,15 +2534,8 @@ class ZoneDetailCard extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         const Text(
-          'Moisture trend',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 8),
-        SizedBox(
-          height: 100,
-          child: TrendChart(
-            seriesA: [58, 56, 52, 48, 43, 38, 34, zone.moisture],
-          ),
+          'Moisture history is available in Analytics after readings are stored.',
+          style: TextStyle(color: Color(0xFF667870)),
         ),
       ],
     ),
@@ -1846,14 +2548,16 @@ class PumpCard extends StatelessWidget {
     required this.data,
     required this.onPump,
     required this.busy,
+    required this.onEmergency,
+    this.stale = false,
     this.simple = false,
-    this.modeControl = true,
   });
   final FarmSnapshot data;
-  final VoidCallback onPump;
+  final ValueChanged<int> onPump;
   final bool busy;
+  final VoidCallback onEmergency;
+  final bool stale;
   final bool simple;
-  final bool modeControl;
 
   @override
   Widget build(BuildContext context) => AppCard(
@@ -1862,79 +2566,131 @@ class PumpCard extends StatelessWidget {
       children: [
         Row(
           children: [
-            Container(
-              width: 50,
-              height: 50,
-              decoration: BoxDecoration(
-                color: const Color(0xFFE1F3EB),
-                borderRadius: BorderRadius.circular(15),
-              ),
-              child: const Icon(
-                Icons.settings_input_component_rounded,
-                color: Color(0xFF087A55),
-              ),
+            const Icon(
+              Icons.settings_input_component_rounded,
+              color: Color(0xFF087A55),
             ),
-            const SizedBox(width: 14),
+            const SizedBox(width: 10),
             const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Shared pump',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                  ),
-                  Text(
-                    'Waters both zones',
-                    style: TextStyle(color: Color(0xFF64756F)),
-                  ),
-                ],
+              child: Text(
+                'Zone pump control',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
             ),
             StatusPill(
-              label: data.pumpOn ? 'Running' : 'Off',
-              color: data.pumpOn
-                  ? const Color(0xFF15966A)
-                  : const Color(0xFFEF4444),
+              label: data.manualMode ? 'Manual' : 'Automatic',
+              color: const Color(0xFF087A55),
             ),
           ],
         ),
-        SizedBox(height: simple ? 20 : 24),
+        const SizedBox(height: 10),
+        Text(
+          data.pumpControlAvailable
+              ? 'Pump status is confirmed by ESP32 telemetry. Pump commands switch the firmware to manual mode.'
+              : stale
+              ? 'Telemetry is stale. Pump commands are disabled until a current reading arrives.'
+              : data.connectionMessage ?? 'Pump control is unavailable until the ESP32 is connected and telemetry arrives.',
+          style: const TextStyle(color: Color(0xFF64756F)),
+        ),
+        if (_fieldCurrent(data, 'safeToRun') && !data.safeToRun) ...[
+          const SizedBox(height: 10),
+          const InfoBanner(
+            icon: Icons.warning_amber_rounded,
+            title: 'Low water: irrigation blocked',
+            text: 'The ESP32 reports unsafe tank level and should keep both pumps off.',
+          ),
+        ],
+        if (_fieldCurrent(data, 'waterLevel') &&
+            _fieldCurrent(data, 'safeToRun') &&
+            data.tankLevel < 20 &&
+            data.safeToRun) ...[
+          const SizedBox(height: 10),
+          const Text(
+            'Below the requested 20% tank threshold. Firmware still reports safe because its current minimum is 1%.',
+            style: TextStyle(color: Color(0xFF9A5B00)),
+          ),
+        ],
+        const SizedBox(height: 14),
+        for (final pump in [1, 2])
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Pump $pump · Zone $pump',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                StatusPill(
+                  label: !_fieldCurrent(data, pump == 1 ? 'pump1' : 'pump2')
+                      ? 'Unknown'
+                      : (pump == 1 ? data.pump1On : data.pump2On)
+                      ? 'ON'
+                      : 'OFF',
+                  color: !_fieldCurrent(data, pump == 1 ? 'pump1' : 'pump2')
+                      ? const Color(0xFFF59E0B)
+                      : (pump == 1 ? data.pump1On : data.pump2On)
+                      ? const Color(0xFF15966A)
+                      : const Color(0xFF667870),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed:
+                      !data.pumpControlAvailable ||
+                          !_fieldCurrent(data, pump == 1 ? 'pump1' : 'pump2') ||
+                          stale ||
+                          busy ||
+                          (!((pump == 1 ? data.pump1On : data.pump2On)) &&
+                              !data.safeToRun)
+                      ? null
+                      : () => onPump(pump),
+                  child: Text(
+                    (pump == 1 ? data.pump1On : data.pump2On)
+                        ? 'Turn off'
+                        : 'Turn on',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        SizedBox(height: simple ? 4 : 8),
         SizedBox(
           width: double.infinity,
-          child: FilledButton.icon(
-            onPressed: busy || !data.pumpControlAvailable ? null : onPump,
-            icon: busy
-                ? const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Icon(
-                    data.pumpOn ? Icons.stop_rounded : Icons.play_arrow_rounded,
-                  ),
-            label: Text(
-              data.pumpControlAvailable
-                  ? (data.pumpOn ? 'Stop irrigation' : 'Start irrigation')
-                  : 'Add relay control to ESP code',
-            ),
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              textStyle: const TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 16,
-              ),
+          child: OutlinedButton.icon(
+            onPressed: data.connected ? onEmergency : null,
+            icon: const Icon(Icons.stop_circle_outlined),
+            label: const Text('Emergency stop · both pumps'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFFB42318),
             ),
           ),
         ),
         if (!simple) ...[
-          const SizedBox(height: 18),
-          DetailRow(label: 'Flow pulses', value: '${data.flowPulses} / 2.5s'),
-          DetailRow(label: 'Tank level', value: '${data.tankLevel}%'),
+          const SizedBox(height: 10),
           DetailRow(
-            label: 'Used today',
-            value: '${data.deliveredToday} / ${data.dailyBudget} L',
+            label: 'Flow rate',
+            value: _fieldCurrent(data, 'flowRate')
+                ? '${data.flowRate.toStringAsFixed(2)} L/min'
+                : '—',
           ),
-          if (modeControl)
-            const DetailRow(label: 'Control mode', value: 'Automatic'),
+          DetailRow(
+            label: 'Total water',
+            value: _fieldCurrent(data, 'totalLitres')
+                ? '${data.deliveredToday.toStringAsFixed(3)} L'
+                : '—',
+          ),
+          DetailRow(
+            label: 'Tank level',
+            value: _fieldCurrent(data, 'waterLevel')
+                ? '${data.tankLevel}%'
+                : '—',
+          ),
+          DetailRow(
+            label: 'Safety locks',
+            value:
+                'P1 ${data.autoLock1 ? 'active' : 'clear'} · P2 ${data.autoLock2 ? 'active' : 'clear'}',
+          ),
         ],
       ],
     ),
@@ -2298,10 +3054,13 @@ class _TrendPainter extends CustomPainter {
   }
 
   void drawLine(Canvas canvas, Size size, List<num> values, Color color) {
+    if (values.isEmpty) return;
     final path = Path();
     for (var i = 0; i < values.length; i++) {
       final point = Offset(
-        i * size.width / (values.length - 1),
+        values.length == 1
+            ? size.width / 2
+            : i * size.width / (values.length - 1),
         size.height - values[i] / 80 * size.height,
       );
       i == 0
@@ -2339,7 +3098,8 @@ class _BarPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final maxValue = values.reduce(math.max).toDouble();
+    if (values.isEmpty) return;
+    final maxValue = math.max(1, values.reduce(math.max)).toDouble();
     final step = size.width / values.length;
     for (var i = 0; i < values.length; i++) {
       final height = values[i] / maxValue * (size.height - 20);
@@ -2366,5 +3126,3 @@ class _BarPainter extends CustomPainter {
   bool shouldRepaint(covariant _BarPainter oldDelegate) =>
       oldDelegate.values != values;
 }
-
-

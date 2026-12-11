@@ -24,45 +24,77 @@ final testWeather = LocalWeather(
 Future<LocalWeather> loadTestWeather() async => testWeather;
 
 void main() {
-  test('telemetry maps the supplied ESP32 fields', () async {
+  test('telemetry maps the finalized WaterTrace ESP32 fields', () async {
     final initial = await DemoFarmService().read();
     final result = applyTelemetry(initial, {
-      'soilRaw': 1525,
-      'soilMoisture': 48,
-      'waterLevelRaw': 1500,
       'waterLevel': 49,
-      'raining': true,
+      'soilMoisture1': 24,
+      'soilMoisture2': 61,
       'temperature': 29.4,
       'humidity': 61.2,
-      'flowPulses': 17,
-      'intervalMs': 2500,
-      'pumpOn': true,
+      'rainPercent': 78,
+      'rainDetected': true,
+      'flowRate': 1.25,
+      'totalLitres': 4.375,
+      'pump1': true,
+      'pump2': false,
+      'manualMode': false,
+      'mode': 'auto',
+      'safeToRun': true,
+      'autoLock1': true,
+      'autoLock2': false,
     });
 
-    expect(result.zones.first.moisture, 48);
-    expect(result.zones.last.live, isFalse);
+    expect(result.zones.first.moisture, 24);
+    expect(result.zones.last.moisture, 61);
+    expect(result.zones.last.live, isTrue);
     expect(result.tankLevel, 49);
     expect(result.raining, isTrue);
-    expect(result.flowPulses, 17);
+    expect(result.rainPercent, 78);
+    expect(result.flowRate, 1.25);
+    expect(result.deliveredToday, 4.375);
     expect(result.temperature, 29.4);
-    expect(result.pumpOn, isTrue);
+    expect(result.pump1On, isTrue);
+    expect(result.pump2On, isFalse);
+    expect(result.manualMode, isFalse);
+    expect(result.autoLock1, isTrue);
     expect(result.connected, isTrue);
     expect(result.pumpControlAvailable, isTrue);
   });
 
-  test('telemetry keeps the last DHT reading when a read fails', () async {
-    final initial = await DemoFarmService().read();
-    final result = applyTelemetry(initial, {
-      'soilRaw': 1525,
-      'waterLevelRaw': 1500,
-      'temperature': null,
-      'humidity': null,
-    });
+  test('command payloads match the firmware handler', () {
+    expect(pumpCommandPayload(1, true), '{"pump1":true}');
+    expect(pumpCommandPayload(1, false), '{"pump1":false}');
+    expect(pumpCommandPayload(2, true), '{"pump2":true}');
+    expect(pumpCommandPayload(2, false), '{"pump2":false}');
+    expect(modeCommandPayload(true), 'manual');
+    expect(modeCommandPayload(false), 'auto');
+    expect(emergencyStopPayload, '{"stop":true}');
+  });
 
-    expect(result.zones.first.moisture, 50);
-    expect(result.tankLevel, 50);
-    expect(result.temperature, initial.temperature);
-    expect(result.humidity, initial.humidity);
+  test('missing and invalid telemetry retains the last valid value', () async {
+    final initial = await DemoFarmService().read();
+    final valid = applyTelemetry(initial, {
+      'waterLevel': 52,
+      'soilMoisture1': 33,
+      'soilMoisture2': 44,
+      'temperature': 26.5,
+      'humidity': 58.0,
+      'pump1': true,
+      'pump2': false,
+    });
+    final preserved = applyTelemetry(valid, {
+      'waterLevel': 120,
+      'soilMoisture1': -2,
+      'temperature': null,
+      'humidity': 'bad',
+    });
+    expect(preserved.zones.first.moisture, 33);
+    expect(preserved.tankLevel, 52);
+    expect(preserved.temperature, 26.5);
+    expect(preserved.humidity, 58.0);
+    expect(preserved.pump1On, isTrue);
+    expect(preserved.dhtError, isTrue);
   });
 
   test('local weather parser uses the highest 24-hour rain chance', () {
@@ -94,7 +126,9 @@ void main() {
     expect(result.condition, 'Partly cloudy');
   });
 
-  testWidgets('home shows two zones and toggles shared pump', (tester) async {
+  testWidgets('home shows two zones and controls independent pumps', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1440, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -108,12 +142,13 @@ void main() {
     expect(find.text('Good morning, Akash'), findsOneWidget);
     expect(find.text('Zone 1 · Tomato'), findsOneWidget);
     expect(find.text('Zone 2 · Chilli'), findsOneWidget);
-    expect(find.text('Start irrigation'), findsOneWidget);
+    expect(find.text('Pump 1 · Zone 1'), findsOneWidget);
+    expect(find.text('Pump 2 · Zone 2'), findsOneWidget);
 
-    await tester.ensureVisible(find.text('Start irrigation'));
-    await tester.tap(find.text('Start irrigation'));
+    await tester.ensureVisible(find.text('Pump 1 · Zone 1'));
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Turn on').first);
     await tester.pumpAndSettle();
-    expect(find.text('Stop irrigation'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, 'Turn off'), findsOneWidget);
     await expectLater(
       find.byType(SmartAgriApp),
       matchesGoldenFile('goldens/home_desktop.png'),

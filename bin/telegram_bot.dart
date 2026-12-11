@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:smart_agri/farm_data.dart';
-import 'package:smart_agri/local_secrets.dart';
 import 'package:smart_agri/mqtt_farm_service.dart';
 
 const _mqttHost = '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud';
@@ -18,22 +17,18 @@ Future<void> main(List<String> arguments) async {
   }
 
   final environment = Platform.environment;
-  final token = _setting(
-    environment,
-    'TELEGRAM_BOT_TOKEN',
-    localTelegramBotToken,
-  );
-  final mqttUsername = _setting(
-    environment,
-    'MQTT_USERNAME',
-    localMqttUsername,
-  );
-  final mqttPassword = _setting(
-    environment,
-    'MQTT_PASSWORD',
-    localMqttPassword,
-  );
+  final token = _setting(environment, 'TELEGRAM_BOT_TOKEN', '');
+  final mqttUsername = _setting(environment, 'MQTT_USERNAME', '');
+  final mqttPassword = _setting(environment, 'MQTT_PASSWORD', '');
   final mqttHost = _setting(environment, 'MQTT_HOST', _mqttHost);
+
+  if (token.isEmpty || mqttUsername.isEmpty || mqttPassword.isEmpty) {
+    stderr.writeln(
+      'Set TELEGRAM_BOT_TOKEN, MQTT_USERNAME and MQTT_PASSWORD in the process environment.',
+    );
+    exitCode = 64;
+    return;
+  }
 
   final stateFile = File(
     environment['TELEGRAM_STATE_FILE'] ?? '.telegram_bot_state.json',

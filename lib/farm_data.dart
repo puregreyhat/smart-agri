@@ -47,10 +47,19 @@ class FarmSnapshot {
     this.soilRaw = 0,
     this.waterLevelRaw = 0,
     this.flowPulses = 0,
-    this.sampleIntervalMs = 2500,
+    this.sampleIntervalMs = 2000,
     this.raining = false,
+    this.rainPercent = 0,
+    this.manualMode = false,
+    this.safeToRun = false,
+    this.autoLock1 = false,
+    this.autoLock2 = false,
+    this.hasTelemetry = false,
+    this.dhtError = false,
+    this.telemetryErrors = const [],
     this.connected = false,
-    this.pumpControlAvailable = true,
+    this.pumpControlAvailable = false,
+    this.connectionMessage,
     this.lastUpdated,
   });
 
@@ -71,8 +80,17 @@ class FarmSnapshot {
   final int flowPulses;
   final int sampleIntervalMs;
   final bool raining;
+  final int rainPercent;
+  final bool manualMode;
+  final bool safeToRun;
+  final bool autoLock1;
+  final bool autoLock2;
+  final bool hasTelemetry;
+  final bool dhtError;
+  final List<String> telemetryErrors;
   final bool connected;
   final bool pumpControlAvailable;
+  final String? connectionMessage;
   final DateTime? lastUpdated;
 
   FarmSnapshot copyWith({
@@ -91,8 +109,18 @@ class FarmSnapshot {
     int? flowPulses,
     int? sampleIntervalMs,
     bool? raining,
+    int? rainPercent,
+    bool? manualMode,
+    bool? safeToRun,
+    bool? autoLock1,
+    bool? autoLock2,
+    bool? hasTelemetry,
+    bool? dhtError,
+    List<String>? telemetryErrors,
     bool? connected,
     bool? pumpControlAvailable,
+    String? connectionMessage,
+    bool clearConnectionMessage = false,
     DateTime? lastUpdated,
   }) => FarmSnapshot(
     zones: zones ?? this.zones,
@@ -112,75 +140,110 @@ class FarmSnapshot {
     flowPulses: flowPulses ?? this.flowPulses,
     sampleIntervalMs: sampleIntervalMs ?? this.sampleIntervalMs,
     raining: raining ?? this.raining,
+    rainPercent: rainPercent ?? this.rainPercent,
+    manualMode: manualMode ?? this.manualMode,
+    safeToRun: safeToRun ?? this.safeToRun,
+    autoLock1: autoLock1 ?? this.autoLock1,
+    autoLock2: autoLock2 ?? this.autoLock2,
+    hasTelemetry: hasTelemetry ?? this.hasTelemetry,
+    dhtError: dhtError ?? this.dhtError,
+    telemetryErrors: telemetryErrors ?? this.telemetryErrors,
     connected: connected ?? this.connected,
     pumpControlAvailable: pumpControlAvailable ?? this.pumpControlAvailable,
+    connectionMessage: clearConnectionMessage
+        ? null
+        : connectionMessage ?? this.connectionMessage,
     lastUpdated: lastUpdated ?? this.lastUpdated,
   );
 }
 
 abstract interface class FarmService {
+  bool get persistHistory;
   Stream<FarmSnapshot> get updates;
   Future<FarmSnapshot> read();
-  Future<FarmSnapshot> setPump(bool running);
+  Future<bool> setPump(int pump, bool running);
+  Future<bool> setMode(bool manual);
+  Future<bool> emergencyStop();
   Future<void> close();
 }
 
 class DemoFarmService implements FarmService {
+  @override
+  bool get persistHistory => false;
+
   FarmSnapshot _snapshot = FarmSnapshot(
     zones: const [
       ZoneData(
         name: 'Zone 1',
         crop: 'Tomato',
         moisture: 32,
-        target: 45,
-        litresNeeded: 0.8,
+        target: 25,
+        litresNeeded: 0,
         colorValue: 0xFF15966A,
       ),
       ZoneData(
         name: 'Zone 2',
         crop: 'Chilli',
         moisture: 41,
-        target: 48,
-        litresNeeded: 0.5,
+        target: 25,
+        litresNeeded: 0,
         colorValue: 0xFFF59E0B,
-        live: false,
       ),
     ],
     temperature: 28,
     humidity: 52,
-    rainProbability: 78,
+    rainProbability: 0,
     tankLevel: 80,
     flowRate: 0,
-    deliveredToday: 3.2,
-    dailyBudget: 8,
+    deliveredToday: 0,
+    dailyBudget: 0,
     pumpOn: false,
-    soilRaw: 2580,
-    waterLevelRaw: 3276,
-    flowPulses: 0,
+    safeToRun: true,
+    connected: true,
+    pumpControlAvailable: true,
+    hasTelemetry: true,
     lastUpdated: DateTime.now(),
   );
 
-  @override
-  Stream<FarmSnapshot> get updates => const Stream.empty();
+  final _updates = StreamController<FarmSnapshot>.broadcast();
 
   @override
-  Future<FarmSnapshot> read() async {
-    await Future<void>.delayed(const Duration(milliseconds: 250));
-    return _snapshot;
-  }
+  Stream<FarmSnapshot> get updates => _updates.stream;
 
   @override
-  Future<FarmSnapshot> setPump(bool running) async {
-    await Future<void>.delayed(const Duration(milliseconds: 180));
+  Future<FarmSnapshot> read() async => _snapshot;
+
+  @override
+  Future<bool> setPump(int pump, bool running) async {
     _snapshot = _snapshot.copyWith(
-      pumpOn: running,
-      flowRate: running ? 1.4 : 0,
-      flowPulses: running ? 17 : 0,
-      lastUpdated: DateTime.now(),
+      pump1On: pump == 1 ? running : _snapshot.pump1On,
+      pump2On: pump == 2 ? running : _snapshot.pump2On,
+      pumpOn: pump == 1
+          ? running || _snapshot.pump2On
+          : running || _snapshot.pump1On,
     );
-    return _snapshot;
+    _updates.add(_snapshot);
+    return true;
   }
 
   @override
-  Future<void> close() async {}
+  Future<bool> setMode(bool manual) async {
+    _snapshot = _snapshot.copyWith(manualMode: manual);
+    _updates.add(_snapshot);
+    return true;
+  }
+
+  @override
+  Future<bool> emergencyStop() async {
+    _snapshot = _snapshot.copyWith(
+      pump1On: false,
+      pump2On: false,
+      pumpOn: false,
+    );
+    _updates.add(_snapshot);
+    return true;
+  }
+
+  @override
+  Future<void> close() async => _updates.close();
 }

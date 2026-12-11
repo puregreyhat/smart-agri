@@ -6,73 +6,150 @@ import 'package:mqtt_client/mqtt_client.dart';
 import 'farm_data.dart';
 import 'mqtt_transport.dart';
 
+const waterTraceHost = '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud';
+const waterTraceTelemetryTopic = 'home/water/data';
+const waterTraceCommandTopic = 'home/water/command';
+
 FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
-  final soilRaw = _integer(json['soilRaw']);
-  final waterRaw = _integer(json['waterLevelRaw']);
-  final soilMoisture =
-      _integerOrNull(json['soilMoisture1']) ??
-      _integerOrNull(json['soilMoisture']) ??
-      (((2050 - soilRaw) / (2050 - 1000)) * 100).round().clamp(0, 100);
-  final soilMoisture2 = _integerOrNull(json['soilMoisture2']);
-  final waterLevel =
-      _integerOrNull(json['waterLevel']) ??
-      (waterRaw / 3000 * 100).round().clamp(0, 100);
-  final pump1On = json['pump1'] is bool
-      ? json['pump1'] as bool
-      : current.pump1On;
-  final pump2On = json['pump2'] is bool
-      ? json['pump2'] as bool
-      : current.pump2On;
+  final fields = <String>{
+    'waterLevel',
+    'soilMoisture1',
+    'soilMoisture2',
+    'temperature',
+    'humidity',
+    'rainPercent',
+    'rainDetected',
+    'flowRate',
+    'totalLitres',
+    'pump1',
+    'pump2',
+    'manualMode',
+    'mode',
+    'safeToRun',
+    'autoLock1',
+    'autoLock2',
+  };
+  if (!json.keys.any(fields.contains)) return current;
+
+  final errors = <String>[];
+  bool percentValid(String key) =>
+      _finiteNumber(json[key]) != null &&
+      _finiteNumber(json[key])! >= 0 &&
+      _finiteNumber(json[key])! <= 100;
+  bool numberValid(String key) => _finiteNumber(json[key]) != null;
+  bool nonnegativeValid(String key) =>
+      numberValid(key) && _finiteNumber(json[key])! >= 0;
+  bool boolValid(String key) => json[key] is bool;
+  for (final key in [
+    'waterLevel',
+    'soilMoisture1',
+    'soilMoisture2',
+    'rainPercent',
+  ]) {
+    if (!percentValid(key)) errors.add(key);
+  }
+  for (final key in ['temperature', 'humidity']) {
+    if (!numberValid(key)) errors.add(key);
+  }
+  for (final key in ['flowRate', 'totalLitres']) {
+    if (!nonnegativeValid(key)) errors.add(key);
+  }
+  for (final key in [
+    'rainDetected',
+    'pump1',
+    'pump2',
+    'manualMode',
+    'safeToRun',
+    'autoLock1',
+    'autoLock2',
+  ]) {
+    if (!boolValid(key)) errors.add(key);
+  }
+  if (json['mode'] != 'manual' && json['mode'] != 'auto') errors.add('mode');
+  if (json['manualMode'] is bool &&
+      (json['mode'] == 'manual') != (json['manualMode'] as bool)) {
+    errors.add('mode/manualMode mismatch');
+  }
+
+  int? percentage(Object? value) {
+    final number = _finiteNumber(value);
+    if (number == null || number < 0 || number > 100) return null;
+    return number.round();
+  }
+
   final zones = [...current.zones];
-  zones[0] = zones[0].copyWith(moisture: soilMoisture, live: true);
-  zones[1] = zones[1].copyWith(
-    moisture: soilMoisture2 ?? zones[1].moisture,
-    live: soilMoisture2 != null,
-  );
+  if (zones.length < 2) return current;
+  final soil1 = percentage(json['soilMoisture1']);
+  final soil2 = percentage(json['soilMoisture2']);
+  zones[0] = zones[0].copyWith(moisture: soil1, live: soil1 != null);
+  zones[1] = zones[1].copyWith(moisture: soil2, live: soil2 != null);
+
+  final pump1 = _boolean(json['pump1']) ?? current.pump1On;
+  final pump2 = _boolean(json['pump2']) ?? current.pump2On;
+  final manual =
+      _boolean(json['manualMode']) ??
+      (json['mode'] == 'manual'
+          ? true
+          : json['mode'] == 'auto'
+          ? false
+          : current.manualMode);
+  final temp = _finiteNumber(json['temperature']);
+  final humidity = _finiteNumber(json['humidity']);
+  final flow = _finiteNumber(json['flowRate']);
+  final litres = _finiteNumber(json['totalLitres']);
+
   return current.copyWith(
     zones: zones,
-    temperature: _number(json['temperature'], fallback: current.temperature),
-    humidity: _number(json['humidity'], fallback: current.humidity),
-    tankLevel: waterLevel,
-    soilRaw: soilRaw,
-    waterLevelRaw: waterRaw,
-    flowRate: _number(json['flowRate'], fallback: current.flowRate),
-    deliveredToday: _number(
-      json['totalLitres'],
-      fallback: current.deliveredToday,
-    ),
-    flowPulses: _integer(json['flowPulses']),
-    sampleIntervalMs: _integer(json['intervalMs'], fallback: 2000),
-    raining: json['rainDetected'] == true || json['raining'] == true,
-    pumpOn: json['pumpOn'] is bool
-        ? json['pumpOn'] as bool
-        : pump1On || pump2On,
-    pump1On: pump1On,
-    pump2On: pump2On,
-    solenoidOn: json['solenoid'] is bool
-        ? json['solenoid'] as bool
-        : current.solenoidOn,
+    temperature: temp ?? current.temperature,
+    humidity: humidity ?? current.humidity,
+    tankLevel: percentage(json['waterLevel']) ?? current.tankLevel,
+    flowRate: flow != null && flow >= 0 ? flow : current.flowRate,
+    deliveredToday: litres != null && litres >= 0
+        ? litres
+        : current.deliveredToday,
+    pumpOn: pump1 || pump2,
+    pump1On: pump1,
+    pump2On: pump2,
+    solenoidOn: _boolean(json['solenoid']) ?? current.solenoidOn,
+    rainPercent: percentage(json['rainPercent']) ?? current.rainPercent,
+    raining: _boolean(json['rainDetected']) ?? current.raining,
+    manualMode: manual,
+    safeToRun: _boolean(json['safeToRun']) ?? current.safeToRun,
+    autoLock1: _boolean(json['autoLock1']) ?? current.autoLock1,
+    autoLock2: _boolean(json['autoLock2']) ?? current.autoLock2,
+    hasTelemetry: true,
+    dhtError: errors.contains('temperature') || errors.contains('humidity'),
+    telemetryErrors: errors,
     connected: true,
     pumpControlAvailable: true,
+    connectionMessage: null,
     lastUpdated: DateTime.now(),
   );
 }
 
-int _integer(Object? value, {int fallback = 0}) =>
-    value is num ? value.round() : fallback;
+double? _finiteNumber(Object? value) {
+  if (value is! num) return null;
+  final number = value.toDouble();
+  return number.isFinite ? number : null;
+}
 
-int? _integerOrNull(Object? value) => value is num ? value.round() : null;
+bool? _boolean(Object? value) => value is bool ? value : null;
 
-double _number(Object? value, {double fallback = 0}) =>
-    value is num && value.isFinite ? value.toDouble() : fallback;
+String pumpCommandPayload(int pump, bool running) {
+  if (pump != 1 && pump != 2) throw RangeError.range(pump, 1, 2, 'pump');
+  return jsonEncode({'pump$pump': running});
+}
+
+String modeCommandPayload(bool manual) => manual ? 'manual' : 'auto';
+const emergencyStopPayload = '{"stop":true}';
 
 class MqttFarmService implements FarmService {
   MqttFarmService({
     required this.host,
     required this.username,
     required this.password,
-    this.telemetryTopic = 'home/water/data',
-    this.commandTopic = 'home/water/command',
+    this.telemetryTopic = waterTraceTelemetryTopic,
+    this.commandTopic = waterTraceCommandTopic,
   });
 
   final String host;
@@ -81,22 +158,26 @@ class MqttFarmService implements FarmService {
   final String telemetryTopic;
   final String commandTopic;
 
-  static const _emptySnapshot = FarmSnapshot(
-    zones: [
+  @override
+  bool get persistHistory => true;
+
+  static final FarmSnapshot _emptySnapshot = FarmSnapshot(
+    zones: const [
       ZoneData(
         name: 'Zone 1',
         crop: 'Tomato',
         moisture: 0,
-        target: 45,
-        litresNeeded: 0.8,
+        target: 25,
+        litresNeeded: 0,
         colorValue: 0xFF15966A,
+        live: false,
       ),
       ZoneData(
         name: 'Zone 2',
         crop: 'Chilli',
         moisture: 0,
-        target: 48,
-        litresNeeded: 0.5,
+        target: 25,
+        litresNeeded: 0,
         colorValue: 0xFFF59E0B,
         live: false,
       ),
@@ -107,90 +188,191 @@ class MqttFarmService implements FarmService {
     tankLevel: 0,
     flowRate: 0,
     deliveredToday: 0,
-    dailyBudget: 8,
+    dailyBudget: 0,
     pumpOn: false,
     pumpControlAvailable: false,
+    connectionMessage: 'Waiting for ESP32 telemetry',
   );
 
-  final _updates = StreamController<FarmSnapshot>.broadcast();
+  final StreamController<FarmSnapshot> _updates = StreamController.broadcast();
   late final MqttClient _client;
   StreamSubscription<List<MqttReceivedMessage<MqttMessage?>>>? _subscription;
   FarmSnapshot _snapshot = _emptySnapshot;
+  Future<void>? _connectFuture;
+  bool _clientCreated = false;
+  bool _subscribed = false;
+  bool _closed = false;
+  Timer? _retryTimer;
 
   @override
   Stream<FarmSnapshot> get updates => _updates.stream;
 
+  void _emit() {
+    if (!_closed && !_updates.isClosed) _updates.add(_snapshot);
+  }
+
+  void _setConnection(bool connected, [String? message]) {
+    _snapshot = _snapshot.copyWith(
+      connected: connected,
+      pumpControlAvailable: connected && _snapshot.hasTelemetry,
+      connectionMessage: message,
+      clearConnectionMessage: connected && message == null,
+    );
+    _emit();
+  }
+
   @override
   Future<FarmSnapshot> read() async {
-    final clientId = 'aquacrop-${DateTime.now().millisecondsSinceEpoch}';
-    _client = createMqttClient(host, clientId)
-      ..keepAlivePeriod = 20
-      ..connectTimeoutPeriod = 5000
-      ..autoReconnect = true
-      ..connectionMessage = MqttConnectMessage()
-          .withClientIdentifier(clientId)
-          .startClean()
-          .withWillQos(MqttQos.atMostOnce);
-
-    try {
-      await _client.connect(username, password);
-      if (_client.connectionStatus?.state != MqttConnectionState.connected) {
-        return _snapshot;
-      }
-      _snapshot = _snapshot.copyWith(
-        connected: true,
-        pumpControlAvailable: false,
-      );
-      _client.subscribe(telemetryTopic, MqttQos.atMostOnce);
-      _subscription = _client.updates?.listen(_onMessages);
-    } on Object {
-      _client.disconnect();
+    if (_closed) return _snapshot;
+    if (username.isEmpty || password.isEmpty) {
+      _setConnection(false, 'Set MQTT credentials with --dart-define');
+      return _snapshot;
     }
+    await (_connectFuture ??= _connect());
     return _snapshot;
+  }
+
+  Future<void> _connect() async {
+    final clientId = 'watertrace-${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      if (!_clientCreated) {
+        _client = createMqttClient(host, clientId)
+          ..keepAlivePeriod = 20
+          ..connectTimeoutPeriod = 8000
+          ..autoReconnect = true
+          ..connectionMessage = MqttConnectMessage()
+              .withClientIdentifier(clientId)
+              .startClean()
+              .withWillQos(MqttQos.atMostOnce);
+        _client.onConnected = _onConnected;
+        _client.onDisconnected = _onDisconnected;
+        _client.onAutoReconnect = () =>
+            _setConnection(false, 'Reconnecting to HiveMQ');
+        _client.onAutoReconnected = _onConnected;
+        _subscription = _client.updates?.listen(
+          _onMessages,
+          onError: (_) {
+            _setConnection(false, 'MQTT message stream error');
+          },
+        );
+        _clientCreated = true;
+      }
+      _setConnection(false, 'Connecting to HiveMQ');
+      await _client.connect(username, password);
+      if (_client.connectionStatus?.state == MqttConnectionState.connected) {
+        _onConnected();
+      } else {
+        _setConnection(false, 'Could not connect to HiveMQ');
+        _connectFuture = null;
+        _scheduleRetry();
+      }
+    } on Object catch (error) {
+      _setConnection(false, 'MQTT connection failed: $error');
+      try {
+        _client.disconnect();
+      } on Object {
+        /* connection was not established */
+      }
+      _connectFuture = null;
+      _scheduleRetry();
+    }
+  }
+
+  void _onConnected() {
+    if (_closed) return;
+    _retryTimer?.cancel();
+    _setConnection(true);
+    if (_subscribed) return;
+    try {
+      _client.subscribe(telemetryTopic, MqttQos.atLeastOnce);
+      _subscribed = true;
+    } on Object catch (error) {
+      _setConnection(false, 'Telemetry subscription failed: $error');
+      _scheduleRetry();
+    }
+  }
+
+  void _onDisconnected() {
+    _setConnection(false, 'Disconnected from HiveMQ');
+    _connectFuture = null;
+    _scheduleRetry();
+  }
+
+  void _scheduleRetry() {
+    if (_closed || username.isEmpty || password.isEmpty) return;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(const Duration(seconds: 5), () {
+      if (_closed ||
+          (_clientCreated &&
+              _client.connectionStatus?.state ==
+                  MqttConnectionState.connected)) {
+        return;
+      }
+      _connectFuture ??= _connect();
+    });
   }
 
   void _onMessages(List<MqttReceivedMessage<MqttMessage?>> messages) {
-    final message = messages.first.payload;
-    if (message is! MqttPublishMessage) return;
-    final payload = MqttPublishPayload.bytesToStringAsString(
-      message.payload.message,
-    );
+    for (final received in messages) {
+      if (received.topic != telemetryTopic) continue;
+      final message = received.payload;
+      if (message is! MqttPublishMessage) continue;
+      final payload = MqttPublishPayload.bytesToStringAsString(
+        message.payload.message,
+      );
+      try {
+        final decoded = jsonDecode(payload);
+        if (decoded is! Map<String, dynamic>) continue;
+        _snapshot = applyTelemetry(_snapshot, decoded);
+        _emit();
+      } on FormatException {
+        _setConnection(true, 'Invalid telemetry JSON received');
+      } on Object {
+        _setConnection(true, 'Telemetry packet could not be parsed');
+      }
+    }
+  }
+
+  Future<bool> _publish(String command) async {
+    if (_closed ||
+        !_clientCreated ||
+        !_snapshot.connected ||
+        _client.connectionStatus?.state != MqttConnectionState.connected) {
+      return false;
+    }
+    final builder = MqttClientPayloadBuilder()..addString(command);
     try {
-      final json = jsonDecode(payload) as Map<String, dynamic>;
-      _snapshot = applyTelemetry(_snapshot, json);
-      _updates.add(_snapshot);
+      return _client.publishMessage(
+            commandTopic,
+            MqttQos.atLeastOnce,
+            builder.payload!,
+          ) >
+          0;
     } on Object {
-      // Ignore malformed packets; the next 2.5-second reading can recover.
+      return false;
     }
   }
 
   @override
-  Future<FarmSnapshot> setPump(bool running) async {
-    if (!_snapshot.pumpControlAvailable) return _snapshot;
-    final payload = MqttClientPayloadBuilder()
-      ..addString(
-        jsonEncode({
-          'mode': 'manual',
-          'manualMode': true,
-          'pump1': running,
-          'pump2': running,
-          'solenoid': running,
-        }),
-      );
-    _client.publishMessage(commandTopic, MqttQos.atLeastOnce, payload.payload!);
-    _snapshot = _snapshot.copyWith(
-      pumpOn: running,
-      pump1On: running,
-      pump2On: running,
-      solenoidOn: running,
-    );
-    return _snapshot;
+  Future<bool> setPump(int pump, bool running) {
+    if (pump != 1 && pump != 2) return Future.value(false);
+    return _publish(pumpCommandPayload(pump, running));
   }
 
   @override
+  Future<bool> setMode(bool manual) => _publish(modeCommandPayload(manual));
+
+  @override
+  Future<bool> emergencyStop() => _publish(emergencyStopPayload);
+
+  @override
   Future<void> close() async {
+    if (_closed) return;
+    _retryTimer?.cancel();
+    _closed = true;
+    _retryTimer?.cancel();
     await _subscription?.cancel();
-    _client.disconnect();
+    if (_clientCreated) _client.disconnect();
     await _updates.close();
   }
 }
