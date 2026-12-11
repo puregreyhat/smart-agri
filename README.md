@@ -36,7 +36,7 @@ flutter build web
 
 ## Connect the hardware later
 
-`lib/farm_data.dart` contains the small `FarmService` boundary. Local prototype credentials are read from the Git-ignored `lib/local_secrets.dart`, so the app connects to `MqttFarmService` without `--dart-define`. Environment values remain optional overrides. See [MQTT_SETUP.md](MQTT_SETUP.md) for the topics and payload.
+`lib/farm_data.dart` contains the small `FarmService` boundary. Copy `.env.example` to the Git-ignored `.env` and set the MQTT values. Flutter reads `MQTT_HOST`, `MQTT_USERNAME`, and `MQTT_PASSWORD` through compile-time defines; the local `lib/local_secrets.dart` remains a fallback. See [MQTT_SETUP.md](MQTT_SETUP.md) for the topics and payload.
 
 The supplied ESP32 firmware is a separate Arduino/C++ project. It currently reads one soil probe, a DHT22, rain state, water level, and flow pulses but only prints to Serial. It must publish the documented telemetry JSON before the app can receive live data. It also needs relay handling before the website can safely control the pump.
 
@@ -44,18 +44,31 @@ The supplied ESP32 firmware is a separate Arduino/C++ project. It currently read
 
 The Dart Telegram service subscribes to the same HiveMQ telemetry and keeps the bot token out of Flutter web builds. It supports `/start`, `/status`, `/alerts_on`, `/alerts_off`, `/settings`, and `/help`, and automatically registers those commands with Telegram.
 
-The Telegram bot and MQTT credentials are read from the ignored `lib/local_secrets.dart`. `TELEGRAM_BOT_TOKEN`, `MQTT_USERNAME`, and `MQTT_PASSWORD` remain available as optional environment-variable overrides.
-
-Check Telegram, HiveMQ, and one real ESP32 packet without starting the permanent bot loop:
+The Telegram service reads `.env` values from the process environment; its token is never passed to Flutter. With `.env` filled in, start the bot from a shell with:
 
 ```sh
+set -a
+. ./.env
+set +a
 dart run bin/telegram_bot.dart --check
 ```
 
-When every check succeeds, start the bot service:
+When every check succeeds, start the bot service from the same sourced shell:
 
 ```sh
 dart run bin/telegram_bot.dart
+```
+
+For Flutter, source the same file and pass only the MQTT settings as compile-time defines:
+
+```sh
+set -a
+. ./.env
+set +a
+flutter run -d chrome \
+  --dart-define="MQTT_HOST=$MQTT_HOST" \
+  --dart-define="MQTT_USERNAME=$MQTT_USERNAME" \
+  --dart-define="MQTT_PASSWORD=$MQTT_PASSWORD"
 ```
 
 Then open a private chat with the bot and send `/start`. The first private chat is saved as the bot owner in the ignored `.telegram_bot_state.json` file. The service alerts once when soil moisture falls below 35%, the tank falls below 20%, temperature reaches 38°C, or rain is detected. It will not repeat an alert until that condition clears and occurs again.

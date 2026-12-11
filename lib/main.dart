@@ -12,8 +12,12 @@ import 'weather_service.dart';
 void main() => runApp(const SmartAgriApp());
 
 FarmService createFarmService() {
+  const environmentHost = String.fromEnvironment('MQTT_HOST');
   const environmentUsername = String.fromEnvironment('MQTT_USERNAME');
   const environmentPassword = String.fromEnvironment('MQTT_PASSWORD');
+  final host = environmentHost.isEmpty
+      ? '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud'
+      : environmentHost;
   final username = environmentUsername.isEmpty
       ? localMqttUsername
       : environmentUsername;
@@ -22,7 +26,7 @@ FarmService createFarmService() {
       : environmentPassword;
   if (username.isEmpty || password.isEmpty) return DemoFarmService();
   return MqttFarmService(
-    host: '6356f8b40c434ceea40f3ba7d1954153.s1.eu.hivemq.cloud',
+    host: host,
     username: username,
     password: password,
   );

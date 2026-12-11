@@ -10,14 +10,25 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
   final soilRaw = _integer(json['soilRaw']);
   final waterRaw = _integer(json['waterLevelRaw']);
   final soilMoisture =
+      _integerOrNull(json['soilMoisture1']) ??
       _integerOrNull(json['soilMoisture']) ??
       (((2050 - soilRaw) / (2050 - 1000)) * 100).round().clamp(0, 100);
+  final soilMoisture2 = _integerOrNull(json['soilMoisture2']);
   final waterLevel =
       _integerOrNull(json['waterLevel']) ??
       (waterRaw / 3000 * 100).round().clamp(0, 100);
+  final pump1On = json['pump1'] is bool
+      ? json['pump1'] as bool
+      : current.pump1On;
+  final pump2On = json['pump2'] is bool
+      ? json['pump2'] as bool
+      : current.pump2On;
   final zones = [...current.zones];
   zones[0] = zones[0].copyWith(moisture: soilMoisture, live: true);
-  zones[1] = zones[1].copyWith(live: false);
+  zones[1] = zones[1].copyWith(
+    moisture: soilMoisture2 ?? zones[1].moisture,
+    live: soilMoisture2 != null,
+  );
   return current.copyWith(
     zones: zones,
     temperature: _number(json['temperature'], fallback: current.temperature),
@@ -25,10 +36,22 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
     tankLevel: waterLevel,
     soilRaw: soilRaw,
     waterLevelRaw: waterRaw,
+    flowRate: _number(json['flowRate'], fallback: current.flowRate),
+    deliveredToday: _number(
+      json['totalLitres'],
+      fallback: current.deliveredToday,
+    ),
     flowPulses: _integer(json['flowPulses']),
-    sampleIntervalMs: _integer(json['intervalMs'], fallback: 2500),
-    raining: json['raining'] == true,
-    pumpOn: json['pumpOn'] is bool ? json['pumpOn'] as bool : current.pumpOn,
+    sampleIntervalMs: _integer(json['intervalMs'], fallback: 2000),
+    raining: json['rainDetected'] == true || json['raining'] == true,
+    pumpOn: json['pumpOn'] is bool
+        ? json['pumpOn'] as bool
+        : pump1On || pump2On,
+    pump1On: pump1On,
+    pump2On: pump2On,
+    solenoidOn: json['solenoid'] is bool
+        ? json['solenoid'] as bool
+        : current.solenoidOn,
     connected: true,
     pumpControlAvailable: true,
     lastUpdated: DateTime.now(),
@@ -48,8 +71,8 @@ class MqttFarmService implements FarmService {
     required this.host,
     required this.username,
     required this.password,
-    this.telemetryTopic = 'smartfarm/esp32-s3/telemetry',
-    this.commandTopic = 'smartfarm/esp32-s3/pump/set',
+    this.telemetryTopic = 'home/water/data',
+    this.commandTopic = 'home/water/command',
   });
 
   final String host;
@@ -145,9 +168,22 @@ class MqttFarmService implements FarmService {
   Future<FarmSnapshot> setPump(bool running) async {
     if (!_snapshot.pumpControlAvailable) return _snapshot;
     final payload = MqttClientPayloadBuilder()
-      ..addString(running ? 'ON' : 'OFF');
+      ..addString(
+        jsonEncode({
+          'mode': 'manual',
+          'manualMode': true,
+          'pump1': running,
+          'pump2': running,
+          'solenoid': running,
+        }),
+      );
     _client.publishMessage(commandTopic, MqttQos.atLeastOnce, payload.payload!);
-    _snapshot = _snapshot.copyWith(pumpOn: running);
+    _snapshot = _snapshot.copyWith(
+      pumpOn: running,
+      pump1On: running,
+      pump2On: running,
+      solenoidOn: running,
+    );
     return _snapshot;
   }
 

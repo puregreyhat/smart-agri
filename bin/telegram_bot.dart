@@ -6,7 +6,7 @@ import 'package:smart_agri/farm_data.dart';
 import 'package:smart_agri/local_secrets.dart';
 import 'package:smart_agri/mqtt_farm_service.dart';
 
-const _mqttHost = '6356f8b40c434ceea40f3ba7d1954153.s1.eu.hivemq.cloud';
+const _mqttHost = '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud';
 const _soilAlertPercent = 35;
 const _tankAlertPercent = 20;
 const _heatAlertCelsius = 38.0;
@@ -33,6 +33,7 @@ Future<void> main(List<String> arguments) async {
     'MQTT_PASSWORD',
     localMqttPassword,
   );
+  final mqttHost = _setting(environment, 'MQTT_HOST', _mqttHost);
 
   final stateFile = File(
     environment['TELEGRAM_STATE_FILE'] ?? '.telegram_bot_state.json',
@@ -40,7 +41,7 @@ Future<void> main(List<String> arguments) async {
 
   final telegram = TelegramApi(token);
   final farm = MqttFarmService(
-    host: _mqttHost,
+    host: mqttHost,
     username: mqttUsername,
     password: mqttPassword,
   );

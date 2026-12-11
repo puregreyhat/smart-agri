@@ -41,6 +41,9 @@ class FarmSnapshot {
     required this.deliveredToday,
     required this.dailyBudget,
     required this.pumpOn,
+    this.pump1On = false,
+    this.pump2On = false,
+    this.solenoidOn = false,
     this.soilRaw = 0,
     this.waterLevelRaw = 0,
     this.flowPulses = 0,
@@ -60,6 +63,9 @@ class FarmSnapshot {
   final double deliveredToday;
   final double dailyBudget;
   final bool pumpOn;
+  final bool pump1On;
+  final bool pump2On;
+  final bool solenoidOn;
   final int soilRaw;
   final int waterLevelRaw;
   final int flowPulses;
@@ -75,7 +81,11 @@ class FarmSnapshot {
     double? humidity,
     int? tankLevel,
     double? flowRate,
+    double? deliveredToday,
     bool? pumpOn,
+    bool? pump1On,
+    bool? pump2On,
+    bool? solenoidOn,
     int? soilRaw,
     int? waterLevelRaw,
     int? flowPulses,
@@ -91,9 +101,12 @@ class FarmSnapshot {
     rainProbability: rainProbability,
     tankLevel: tankLevel ?? this.tankLevel,
     flowRate: flowRate ?? this.flowRate,
-    deliveredToday: deliveredToday,
+    deliveredToday: deliveredToday ?? this.deliveredToday,
     dailyBudget: dailyBudget,
     pumpOn: pumpOn ?? this.pumpOn,
+    pump1On: pump1On ?? this.pump1On,
+    pump2On: pump2On ?? this.pump2On,
+    solenoidOn: solenoidOn ?? this.solenoidOn,
     soilRaw: soilRaw ?? this.soilRaw,
     waterLevelRaw: waterLevelRaw ?? this.waterLevelRaw,
     flowPulses: flowPulses ?? this.flowPulses,

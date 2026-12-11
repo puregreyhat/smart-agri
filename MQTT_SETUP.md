@@ -80,13 +80,19 @@ synchronized to the same relay state.
 
 ## Start the Flutter client
 
-Flutter reads the local MQTT credentials from the ignored
-`lib/local_secrets.dart`, so no command-line credentials are required:
+Copy `.env.example` to `.env` and fill in the MQTT values. The `.env` file is
+ignored by Git. Source it and pass the MQTT settings as compile-time defines:
 
 ```sh
-flutter run -d chrome
+set -a
+. ./.env
+set +a
+flutter run -d chrome \
+  --dart-define="MQTT_HOST=$MQTT_HOST" \
+  --dart-define="MQTT_USERNAME=$MQTT_USERNAME" \
+  --dart-define="MQTT_PASSWORD=$MQTT_PASSWORD"
 ```
 
-A compiled web app exposes embedded credentials to browser users, so direct
+A compiled web app exposes embedded MQTT credentials to browser users, so direct
 broker login is suitable only for this local prototype. Use a backend or
 short-lived scoped credentials before public deployment.
