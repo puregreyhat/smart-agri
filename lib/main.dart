@@ -4,10 +4,12 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'demo_page.dart';
+import 'allocation_pages.dart';
 import 'farm_data.dart';
 import 'farm_history.dart';
 import 'mqtt_farm_service.dart';
 import 'weather_service.dart';
+import 'water_allocation.dart';
 
 void main() => runApp(const SmartAgriApp());
 
@@ -63,7 +65,8 @@ class SmartAgriApp extends StatelessWidget {
 enum AppPage {
   home('Home', Icons.home_rounded),
   dashboard('Dashboard', Icons.dashboard_rounded),
-  zones('Zones', Icons.grass_rounded),
+  zones('Zone management', Icons.grass_rounded),
+  allocation('Allocation', Icons.water_drop_rounded),
   live('Live data', Icons.sensors_rounded),
   irrigation('Irrigation', Icons.water_drop_rounded),
   weather('Weather', Icons.cloud_rounded),
@@ -101,6 +104,33 @@ class _FarmShellState extends State<FarmShell> {
   Future<void>? historyOpen;
   List<Map<String, Object?>> readings = const [];
   List<Map<String, Object?>> events = const [];
+  List<CropProfile> cropProfiles = const [];
+  List<ZoneConfiguration> zoneConfigurations = const [
+    ZoneConfiguration(
+      id: 1,
+      name: 'Zone 1',
+      cropProfileId: '',
+      areaM2: null,
+      moistureTarget: null,
+      priority: null,
+      enabled: false,
+    ),
+    ZoneConfiguration(
+      id: 2,
+      name: 'Zone 2',
+      cropProfileId: '',
+      areaM2: null,
+      moistureTarget: null,
+      priority: null,
+      enabled: false,
+    ),
+  ];
+  TankSettings tankSettings = const TankSettings(
+    capacityLitres: null,
+    reserveLitres: null,
+  );
+  AllocationPlan? allocationPlan;
+  int? currentAllocationId;
   FarmSnapshot? previousSnapshot;
   bool weatherLoading = true;
   LocalWeather? localWeather;
@@ -110,6 +140,7 @@ class _FarmShellState extends State<FarmShell> {
   static const mobilePages = [
     AppPage.home,
     AppPage.zones,
+    AppPage.allocation,
     AppPage.irrigation,
     AppPage.analytics,
   ];
@@ -143,8 +174,16 @@ class _FarmShellState extends State<FarmShell> {
   Future<void> _openHistory() async {
     try {
       await historyStore.open();
+      final storedCrops = await historyStore.loadCropProfiles();
+      final storedZones = await historyStore.loadZoneConfigurations();
+      final storedTank = await historyStore.loadTankSettings();
       if (!mounted) return;
-      setState(() => historyAvailable = historyStore.supported);
+      setState(() {
+        historyAvailable = historyStore.supported;
+        cropProfiles = storedCrops;
+        if (storedZones.length == 2) zoneConfigurations = storedZones;
+        tankSettings = storedTank;
+      });
       await _reloadHistory();
     } on Object {
       if (mounted) setState(() => historyAvailable = false);
@@ -167,6 +206,145 @@ class _FarmShellState extends State<FarmShell> {
     } on Object {
       if (mounted) setState(() => historyAvailable = false);
     }
+  }
+
+  Future<void> _saveCrop(CropProfile value) async {
+    await historyOpen;
+    await historyStore.saveCropProfile(value);
+    if (!mounted) return;
+    setState(() {
+      cropProfiles = [
+        ...cropProfiles.where((crop) => crop.id != value.id),
+        value,
+      ]..sort((a, b) => a.name.compareTo(b.name));
+      allocationPlan = null;
+    });
+  }
+
+  Future<void> _saveZone(ZoneConfiguration value) async {
+    await historyOpen;
+    await historyStore.saveZoneConfiguration(value);
+    if (!mounted) return;
+    setState(() {
+      zoneConfigurations = [
+        for (final zone in zoneConfigurations)
+          zone.id == value.id ? value : zone,
+      ];
+      allocationPlan = null;
+    });
+  }
+
+  Future<void> _saveTank(TankSettings value) async {
+    await historyOpen;
+    await historyStore.saveTankSettings(value);
+    if (!mounted) return;
+    setState(() {
+      tankSettings = value;
+      allocationPlan = null;
+    });
+  }
+
+  Future<void> _previewAllocation() async {
+    final snapshot = data;
+    if (snapshot == null) return;
+    await historyOpen;
+    final previous1 = await historyStore.previousWaterLitres(1);
+    final previous2 = await historyStore.previousWaterLitres(2);
+    final inputs = [
+      for (final zone in zoneConfigurations)
+        AllocationZoneInput(
+          configuration: zone,
+          crop: cropProfiles
+              .where((crop) => crop.id == zone.cropProfileId)
+              .firstOrNull,
+          currentMoisture:
+              _fieldCurrent(
+                snapshot,
+                zone.id == 1 ? 'soilMoisture1' : 'soilMoisture2',
+              )
+              ? snapshot.zones[zone.id - 1].moisture.toDouble()
+              : null,
+          previousWaterLitres: zone.id == 1 ? previous1 : previous2,
+        ),
+    ];
+    final plan = calculateAllocation(
+      zones: inputs,
+      tank: tankSettings,
+      waterLevelPercent: _fieldCurrent(snapshot, 'waterLevel')
+          ? snapshot.tankLevel.toDouble()
+          : null,
+      temperatureC: _fieldCurrent(snapshot, 'temperature')
+          ? snapshot.temperature
+          : null,
+      rainDetected: _fieldCurrent(snapshot, 'rainDetected')
+          ? snapshot.raining
+          : null,
+      flowRateLitresPerMinute: _fieldCurrent(snapshot, 'flowRate')
+          ? snapshot.flowRate
+          : null,
+    );
+    final id = await historyStore.recordAllocation(
+      plan,
+      waterLevel: _fieldCurrent(snapshot, 'waterLevel')
+          ? snapshot.tankLevel.toDouble()
+          : null,
+      temperature: _fieldCurrent(snapshot, 'temperature')
+          ? snapshot.temperature
+          : null,
+      rainDetected: _fieldCurrent(snapshot, 'rainDetected') && snapshot.raining,
+    );
+    if (mounted) {
+      setState(() {
+        allocationPlan = plan;
+        currentAllocationId = id;
+      });
+    }
+  }
+
+  Future<void> _executeAllocation() async {
+    final plan = allocationPlan;
+    final snapshot = data;
+    if (plan == null ||
+        snapshot == null ||
+        !canExecuteAllocation(
+          plan: plan,
+          connected: snapshot.connected,
+          safeToRun: snapshot.safeToRun,
+          raining: snapshot.raining,
+          stale: stale,
+          busy: changingPump,
+        )) {
+      return;
+    }
+    final payload = allocationCommandPayload(plan);
+    setState(() => changingPump = true);
+    final sent = await widget.service.runAllocation(payload);
+    final allocationId = currentAllocationId;
+    if (allocationId != null) {
+      await historyOpen;
+      await historyStore.updateAllocationStatus(
+        allocationId,
+        sent ? 'requested' : 'request_failed',
+      );
+    }
+    if (!mounted) return;
+    setState(() => changingPump = false);
+    _saveEvent(
+      'allocation',
+      sent ? 'Allocation requested' : 'Allocation request failed',
+      sent
+          ? 'Requested ${plan.totalAllocatedLitres.toStringAsFixed(2)} L across the two zones; awaiting ESP32 telemetry.'
+          : 'MQTT command was not sent.',
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          sent
+              ? 'Allocation request sent; waiting for ESP32 telemetry confirmation.'
+              : 'Allocation request failed; MQTT is unavailable.',
+        ),
+      ),
+    );
   }
 
   void _acceptSnapshot(FarmSnapshot value) {
@@ -209,6 +387,46 @@ class _FarmShellState extends State<FarmShell> {
           .catchError((_) {});
     }
     if (previous == null) return;
+    final delivered1 =
+        value.zone1DeliveredLitres < previous.zone1DeliveredLitres
+        ? value.zone1DeliveredLitres
+        : value.zone1DeliveredLitres - previous.zone1DeliveredLitres;
+    final delivered2 =
+        value.zone2DeliveredLitres < previous.zone2DeliveredLitres
+        ? value.zone2DeliveredLitres
+        : value.zone2DeliveredLitres - previous.zone2DeliveredLitres;
+    if (delivered1 > 0) {
+      historyOpen
+          ?.then(
+            (_) => historyStore.recordWaterConsumption(
+              zoneId: 1,
+              allocatedLitres: previous.allocatedLitres1,
+              deliveredLitres: delivered1,
+              flowRate: value.flowRate,
+              runtimeSeconds: value.flowRate > 0
+                  ? delivered1 / value.flowRate * 60
+                  : null,
+              allocationId: currentAllocationId,
+            ),
+          )
+          .catchError((_) {});
+    }
+    if (delivered2 > 0) {
+      historyOpen
+          ?.then(
+            (_) => historyStore.recordWaterConsumption(
+              zoneId: 2,
+              allocatedLitres: previous.allocatedLitres2,
+              deliveredLitres: delivered2,
+              flowRate: value.flowRate,
+              runtimeSeconds: value.flowRate > 0
+                  ? delivered2 / value.flowRate * 60
+                  : null,
+              allocationId: currentAllocationId,
+            ),
+          )
+          .catchError((_) {});
+    }
     final newlyInvalid = value.telemetryErrors
         .where((field) => !previous.telemetryErrors.contains(field))
         .toList();
@@ -253,11 +471,18 @@ class _FarmShellState extends State<FarmShell> {
         'Confirmed by ESP32 telemetry.',
       );
     }
-    if (previous.manualMode != value.manualMode) {
+    if (previous.manualMode != value.manualMode && !value.allocationMode) {
       _saveEvent(
         'mode',
         value.manualMode ? 'Manual mode enabled' : 'Automatic mode enabled',
         'Mode confirmed by ESP32 telemetry.',
+      );
+    }
+    if (previous.allocationMode != value.allocationMode) {
+      _saveEvent(
+        'allocation',
+        value.allocationMode ? 'Allocation started' : 'Allocation stopped',
+        'ESP32 status: ${value.allocationStatus.replaceAll('_', ' ')}.',
       );
     }
     if (previous.safeToRun && !value.safeToRun) {
@@ -278,7 +503,7 @@ class _FarmShellState extends State<FarmShell> {
       _saveEvent(
         'rain',
         value.raining ? 'Rain detected' : 'Rain stopped',
-        'Rain state reported by the ESP32. Rain does not currently inhibit irrigation in the supplied firmware.',
+        'Rain state reported by the ESP32; checked-in firmware suspends irrigation while rain is active.',
       );
     }
     if (!previous.autoLock1 && value.autoLock1) {
@@ -322,6 +547,16 @@ class _FarmShellState extends State<FarmShell> {
 
   Future<void> _sendPump(int pump) async {
     if (data == null || changingPump) return;
+    if (data!.allocationMode) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Pump buttons are locked while ESP32 allocation is running.',
+          ),
+        ),
+      );
+      return;
+    }
     if (!data!.connected || stale) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -469,15 +704,15 @@ class _FarmShellState extends State<FarmShell> {
                   title: const Brand(compact: true),
                   actions: [
                     StatusPill(
-                      label: !snapshot.hasTelemetry
-                          ? (snapshot.connectionMessage == null
-                                ? 'Waiting for ESP32'
-                                : 'Offline')
-                          : stale
+                      label: stale && snapshot.hasTelemetry
                           ? 'Stale data'
                           : snapshot.connected
-                          ? 'MQTT live'
-                          : 'Offline',
+                          ? snapshot.hasTelemetry
+                                ? 'MQTT live'
+                                : 'Connected · waiting'
+                          : snapshot.hasTelemetry
+                          ? 'Offline'
+                          : 'Waiting for ESP32',
                       color: snapshot.connected
                           ? stale
                                 ? const Color(0xFFF59E0B)
@@ -557,7 +792,25 @@ class _FarmShellState extends State<FarmShell> {
       weatherError: weatherError,
       onWeatherRefresh: loadWeather,
     ),
-    AppPage.zones => ZonesPage(data: snapshot),
+    AppPage.zones => ZoneManagementPage(
+      data: snapshot,
+      zones: zoneConfigurations,
+      crops: cropProfiles,
+      tank: tankSettings,
+      onSaveZone: _saveZone,
+      onSaveCrop: _saveCrop,
+      onSaveTank: _saveTank,
+    ),
+    AppPage.allocation => WaterAllocationPage(
+      data: snapshot,
+      zones: zoneConfigurations,
+      crops: cropProfiles,
+      tank: tankSettings,
+      plan: allocationPlan,
+      busy: changingPump,
+      onPreview: _previewAllocation,
+      onExecute: _executeAllocation,
+    ),
     AppPage.live => LiveDataPage(data: snapshot),
     AppPage.irrigation => IrrigationPage(
       data: snapshot,
@@ -1013,9 +1266,9 @@ class DashboardPage extends StatelessWidget {
       ),
       const SizedBox(height: 18),
       const InfoBanner(
-        icon: Icons.info_outline_rounded,
-        title: 'Priority allocation pending',
-        text: 'The ESP32 currently controls each pump independently. Zone prioritization and tank-volume allocation are not operational.',
+        icon: Icons.tune_rounded,
+        title: 'Allocation estimates need calibration',
+        text: 'Configure a measured crop water factor (K), area, moisture targets, tank capacity and reserve before previewing an allocation.',
       ),
     ],
   );
@@ -1292,9 +1545,9 @@ class ZonesPage extends StatelessWidget {
       ),
       const SizedBox(height: 18),
       const InfoBanner(
-        icon: Icons.info_outline_rounded,
-        title: 'Priority allocation pending',
-        text: 'Current firmware runs each pump independently from its soil threshold. Priority ranking and tank-volume allocation are not implemented.',
+        icon: Icons.tune_rounded,
+        title: 'Allocation settings',
+        text: 'Set calibrated crop profiles and tank settings in Zone Management. Allocation estimates are sent to the ESP32 for sequential execution.',
       ),
     ],
   );
@@ -1575,7 +1828,7 @@ class IrrigationPage extends StatelessWidget {
                       const SizedBox(height: 18),
                       Text(
                         automatic
-                            ? 'Firmware starts below 25% soil moisture, stops at 60%, and limits each automatic run to 60 seconds.'
+                            ? 'Checked-in firmware starts below 30% soil moisture, stops at 60%, and limits each pump run to 60 seconds.'
                             : 'Manual pump commands control each zone independently. ESP32 water-level safety remains active.',
                         style: const TextStyle(
                           color: Color(0xFF5F716A),
@@ -1614,9 +1867,12 @@ class IrrigationPage extends StatelessWidget {
                   ? 'Safe to run'
                   : 'Irrigation blocked',
             ),
-            DetailRow(label: 'Firmware threshold', value: '1% minimum'),
+            DetailRow(
+              label: 'Checked-in sketch threshold',
+              value: '20% minimum',
+            ),
             const Text(
-              'Project requirement is 20%. The supplied firmware uses 1%; update and verify the firmware threshold before treating 20% as active protection.',
+              'The previously supplied final sketch used 1%. Verify that this checked-in sketch is the one flashed to the board before relying on the 20% threshold.',
               style: TextStyle(color: Color(0xFF9A5B00), height: 1.4),
             ),
           ],
@@ -1644,8 +1900,18 @@ class IrrigationPage extends StatelessWidget {
                         ? 'Pump ON'
                         : 'Pump OFF'}',
               ),
+            DetailRow(
+              label: 'Allocation mode',
+              value: data.allocationMode
+                  ? 'Active · ${data.pump1On
+                        ? 'Zone 1'
+                        : data.pump2On
+                        ? 'Zone 2'
+                        : 'Starting'}'
+                  : 'Not active',
+            ),
             const Text(
-              'Priority ranking and tank-volume allocation are not implemented by this firmware.',
+              'Allocation preview is calculated in the app; this firmware executes the requested litres sequentially. Soil and crop water factors require field calibration.',
               style: TextStyle(color: Color(0xFF667870)),
             ),
           ],
@@ -1663,7 +1929,7 @@ class IrrigationPage extends StatelessWidget {
             const SizedBox(height: 16),
             const DetailRow(
               label: 'Start watering below soil moisture',
-              value: '25%',
+              value: '30%',
             ),
             const DetailRow(
               label: 'Stop watering at soil moisture',
@@ -1746,7 +2012,7 @@ class WeatherPage extends StatelessWidget {
                     : '—',
               ),
               const Text(
-                'Rain data is displayed for awareness. Current firmware does not inhibit irrigation based on rainfall.',
+                'The checked-in firmware suspends irrigation while rain is detected. Allocation preview also follows the saved rain policy.',
                 style: TextStyle(color: Color(0xFF667870)),
               ),
             ],
@@ -2123,13 +2389,13 @@ class AlertsPage extends StatelessWidget {
           const InfoBanner(
             icon: Icons.info_outline_rounded,
             title: '20% tank threshold mismatch',
-            text: 'The tank is below 20%, but the firmware still reports safeToRun. Firmware currently uses a 1% minimum.',
+            text: 'The tank is below 20%, but the checked-in firmware reports safeToRun. Verify that the matching firmware build is flashed.',
           ),
         if (_fieldCurrent(data, 'rainDetected') && data.raining)
           const InfoBanner(
             icon: Icons.umbrella_rounded,
             title: 'Rain detected',
-            text: 'Rain detection is reported, but the supplied firmware does not inhibit irrigation for rain.',
+            text: 'Rain is detected. The checked-in firmware blocks irrigation while rain is active; the status remains visible here.',
           ),
         if (data.dhtError)
           const InfoBanner(
@@ -2224,14 +2490,14 @@ class SettingsPage extends StatelessWidget {
       const SizedBox(height: 14),
       const InfoBanner(
         icon: Icons.umbrella_rounded,
-        title: 'Rain delay not implemented',
-        text: 'The rain sensor is monitored, but firmware automatic irrigation does not currently use rain to block watering.',
+        title: 'Rain policy',
+        text: 'The checked-in firmware blocks irrigation while rain is active; allocation previews also suspend when rain policy is enabled.',
       ),
       const SizedBox(height: 14),
       const InfoBanner(
         icon: Icons.alt_route_rounded,
-        title: 'Priority allocation pending',
-        text: 'Firmware needs a priority and tank-volume allocation algorithm before application status can report this as operational.',
+        title: 'Allocation mode',
+        text: 'The app ranks zones and caps allocations to usable tank water. The ESP32 runs the two requested allocations sequentially under its safety and runtime limits.',
       ),
       const SizedBox(height: 14),
       const InfoBanner(
@@ -2451,8 +2717,8 @@ class ZoneSummary extends StatelessWidget {
               const SizedBox(height: 7),
               Text(
                 zone.live
-                    ? 'Starts below 25% · Pump ${pumpOn ? 'ON' : 'OFF'}'
-                    : 'Starts below 25% · Pump ${pumpOn ? 'ON' : 'OFF'}',
+                    ? 'Hardware auto starts below 30% · Pump ${pumpOn ? 'ON' : 'OFF'}'
+                    : 'Hardware auto starts below 30% · Pump ${pumpOn ? 'ON' : 'OFF'}',
                 style: const TextStyle(color: Color(0xFF64756F)),
               ),
               const SizedBox(height: 10),
@@ -2521,7 +2787,10 @@ class ZoneDetailCard extends StatelessWidget {
                     label: 'Current moisture',
                     value: zone.live ? '${zone.moisture}%' : 'No reading',
                   ),
-                  const DetailRow(label: 'Automatic start', value: 'Below 25%'),
+                  const DetailRow(
+                    label: 'Hardware auto start',
+                    value: 'Below 30%',
+                  ),
                   const DetailRow(
                     label: 'Automatic stop',
                     value: 'At or above 60%',

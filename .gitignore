@@ -49,6 +49,7 @@ app.*.map.json
 # Local service credentials
 key.txt
 lib/local_secrets.dart
+/mqtt.local.json
 
 # Local ESP32 Wi-Fi and MQTT credentials
 esp32/**/secrets.h

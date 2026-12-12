@@ -17,19 +17,17 @@ operation.
 
 ## Configure credentials
 
-Do not add broker credentials to tracked source. Supply the account's current
-credentials through compile-time defines. In PowerShell, set the environment
-variables locally (do not commit them), then run:
+Do not add broker credentials to tracked source. Copy
+`mqtt.local.example.json` to the ignored `mqtt.local.json`, fill in the current
+HiveMQ credentials, and keep that local file untracked. Run:
 
 ```powershell
-$env:MQTT_HOST = '7a973b6283844a0da7918c06127281fd.s1.eu.hivemq.cloud'
-$env:MQTT_USERNAME = '<your HiveMQ username>'
-$env:MQTT_PASSWORD = '<your HiveMQ password>'
-flutter run --release -d <device-id> `
-  --dart-define=MQTT_HOST=$env:MQTT_HOST `
-  --dart-define=MQTT_USERNAME=$env:MQTT_USERNAME `
-  --dart-define=MQTT_PASSWORD=$env:MQTT_PASSWORD
+Copy-Item mqtt.local.example.json mqtt.local.json
+flutter run --release -d <device-id> --dart-define-from-file=mqtt.local.json
 ```
+
+Use the same `--dart-define-from-file=mqtt.local.json` option with
+`flutter build apk --release` when building an installable APK.
 
 Compile-time defines are embedded in the application binary. They are suitable
 for a controlled prototype, but are not a secret store for a publicly
@@ -41,8 +39,10 @@ public release.
 The app accepts the firmware fields `waterLevel`, `soilMoisture1`,
 `soilMoisture2`, `temperature`, `humidity`, `rainPercent`, `rainDetected`,
 `flowRate`, `totalLitres`, `pump1`, `pump2`, `manualMode`, `mode`, `safeToRun`,
-`autoLock1`, and `autoLock2`. Missing or invalid fields are called out and do
-not overwrite the last valid value. The supplied firmware publishes retained
+`autoLock1`, and `autoLock2`. Allocation firmware additionally publishes
+`allocationStatus`, `allocation1`, `allocation2`, `zone1DeliveredLitres` and
+`zone2DeliveredLitres`. Missing or invalid fields are called out and do not
+overwrite the last valid value. The supplied firmware publishes retained
 telemetry.
 
 ## Commands
@@ -54,21 +54,41 @@ telemetry.
 | Manual mode | `manual` |
 | Automatic mode | `auto` |
 | Emergency stop | `{"stop":true}` |
+| Run app-calculated allocation | `{"mode":"allocation","allocation1":<litres>,"allocation2":<litres>,"suspendOnRain":true}` |
 
 The firmware interprets individual pump commands as manual control. `auto`
 returns control to the firmware's automatic soil-moisture loop.
 
-## Firmware limitations shown in the application
+Allocation mode takes the two calculated litre amounts and runs the zones
+sequentially. Telemetry reports `allocationStatus`, `allocation1`,
+`allocation2`, `zone1DeliveredLitres` and `zone2DeliveredLitres`. The shared
+flow sensor measures the active zone. Emergency stop, water-level safety,
+configured rain suspension, MQTT-loss shutdown and the 60-second per-pump run
+limit stay on the ESP32.
 
-- The project requirement says stop below 20% tank level; supplied firmware
-  currently uses `MIN_WATER = 1`. The app reports firmware `safeToRun` and flags
-  the mismatch instead of claiming a 20% hardware interlock.
-- Firmware soil thresholds are 25% to start and 60% to stop. Automatic pump
-  runs are limited to 60 seconds and expose per-pump safety locks.
-- Rain detection is displayed, but the supplied `automaticIrrigation()` does not
-  use rain to inhibit watering.
-- Priority ranking and tank-volume allocation are not implemented by the
-  supplied firmware and are marked pending in the app.
+## Allocation model
+
+SQLite stores two zone configurations, custom crop profiles, tank settings,
+allocation previews/requests and per-zone delivered-water records. The app
+uses area, crop name, low/medium/high priority and low/medium/high moisture
+target. It starts with generic crop estimates (`K = 10`, urgency `0.5`) so
+farmers do not need to enter those technical values. These are software
+defaults, not validated crop recommendations. Temperature adjustment uses
+the requested defaults (25°C, 0.02 coefficient, 0.8–1.5 clamp).
+
+The normalized water-use urgency is calculated as
+`clamp(1 - prior-24-hour delivered litres / current demand, 0, 1)`; this is an
+explicit application heuristic because the project gives no exact formula for
+that score component. Priority weights follow the requested 50/25/15/10 mix.
+
+The checked-in firmware sketch currently uses `MIN_WATER = 20`, soil auto
+thresholds of 30% start / 60% stop, a 60-second pump limit, and suspends both
+automatic and allocation irrigation during rain. The previously supplied
+final hardware sketch used `MIN_WATER = 1` and a 25% start threshold, and did
+not contain the checked-in sketch's solenoid output. Verify which sketch and
+wiring are on the ESP32-S3 before flashing or relying on these values. The app
+reports hardware telemetry; its 20% allocation reserve is separately set in
+Tank Settings and is not a replacement for firmware water safety.
 
 ## Local history
 

@@ -51,6 +51,12 @@ class FarmSnapshot {
     this.raining = false,
     this.rainPercent = 0,
     this.manualMode = false,
+    this.allocationMode = false,
+    this.allocationStatus = 'idle',
+    this.allocatedLitres1 = 0,
+    this.allocatedLitres2 = 0,
+    this.zone1DeliveredLitres = 0,
+    this.zone2DeliveredLitres = 0,
     this.safeToRun = false,
     this.autoLock1 = false,
     this.autoLock2 = false,
@@ -82,6 +88,12 @@ class FarmSnapshot {
   final bool raining;
   final int rainPercent;
   final bool manualMode;
+  final bool allocationMode;
+  final String allocationStatus;
+  final double allocatedLitres1;
+  final double allocatedLitres2;
+  final double zone1DeliveredLitres;
+  final double zone2DeliveredLitres;
   final bool safeToRun;
   final bool autoLock1;
   final bool autoLock2;
@@ -111,6 +123,12 @@ class FarmSnapshot {
     bool? raining,
     int? rainPercent,
     bool? manualMode,
+    bool? allocationMode,
+    String? allocationStatus,
+    double? allocatedLitres1,
+    double? allocatedLitres2,
+    double? zone1DeliveredLitres,
+    double? zone2DeliveredLitres,
     bool? safeToRun,
     bool? autoLock1,
     bool? autoLock2,
@@ -142,6 +160,12 @@ class FarmSnapshot {
     raining: raining ?? this.raining,
     rainPercent: rainPercent ?? this.rainPercent,
     manualMode: manualMode ?? this.manualMode,
+    allocationMode: allocationMode ?? this.allocationMode,
+    allocationStatus: allocationStatus ?? this.allocationStatus,
+    allocatedLitres1: allocatedLitres1 ?? this.allocatedLitres1,
+    allocatedLitres2: allocatedLitres2 ?? this.allocatedLitres2,
+    zone1DeliveredLitres: zone1DeliveredLitres ?? this.zone1DeliveredLitres,
+    zone2DeliveredLitres: zone2DeliveredLitres ?? this.zone2DeliveredLitres,
     safeToRun: safeToRun ?? this.safeToRun,
     autoLock1: autoLock1 ?? this.autoLock1,
     autoLock2: autoLock2 ?? this.autoLock2,
@@ -164,6 +188,7 @@ abstract interface class FarmService {
   Future<bool> setPump(int pump, bool running);
   Future<bool> setMode(bool manual);
   Future<bool> emergencyStop();
+  Future<bool> runAllocation(String payload);
   Future<void> close();
 }
 
@@ -240,6 +265,13 @@ class DemoFarmService implements FarmService {
       pump2On: false,
       pumpOn: false,
     );
+    _updates.add(_snapshot);
+    return true;
+  }
+
+  @override
+  Future<bool> runAllocation(String payload) async {
+    _snapshot = _snapshot.copyWith(manualMode: false, allocationMode: true);
     _updates.add(_snapshot);
     return true;
   }

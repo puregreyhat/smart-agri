@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_agri/demo_page.dart';
+import 'package:smart_agri/allocation_pages.dart';
 import 'package:smart_agri/farm_data.dart';
 import 'package:smart_agri/main.dart';
 import 'package:smart_agri/mqtt_farm_service.dart';
 import 'package:smart_agri/weather_service.dart';
+import 'package:smart_agri/water_allocation.dart';
 
 final testWeather = LocalWeather(
   location: 'Pune',
@@ -70,6 +72,25 @@ void main() {
     expect(modeCommandPayload(true), 'manual');
     expect(modeCommandPayload(false), 'auto');
     expect(emergencyStopPayload, '{"stop":true}');
+  });
+
+  test('allocation telemetry preserves execution status for the UI', () async {
+    final initial = await DemoFarmService().read();
+    final result = applyTelemetry(initial, {
+      'mode': 'allocation',
+      'manualMode': false,
+      'allocationStatus': 'running_zone_2',
+      'pump1': false,
+      'pump2': true,
+      'allocation1': 1.25,
+      'allocation2': 2.5,
+      'zone1DeliveredLitres': 0,
+      'zone2DeliveredLitres': 0.5,
+    });
+    expect(result.allocationMode, isTrue);
+    expect(result.allocationStatus, 'running_zone_2');
+    expect(result.pump2On, isTrue);
+    expect(result.allocatedLitres2, 2.5);
   });
 
   test('missing and invalid telemetry retains the last valid value', () async {
@@ -168,13 +189,94 @@ void main() {
 
     expect(find.text('Good morning, Akash'), findsOneWidget);
     expect(find.text('Home'), findsOneWidget);
-    expect(find.text('Zones'), findsOneWidget);
+    expect(find.text('Zone management'), findsOneWidget);
+    expect(find.text('Allocation'), findsOneWidget);
     expect(find.text('Irrigation'), findsOneWidget);
     expect(find.text('Analytics'), findsOneWidget);
     await expectLater(
       find.byType(SmartAgriApp),
       matchesGoldenFile('goldens/home_mobile.png'),
     );
+  });
+
+  testWidgets('zone form creates, assigns and saves a crop profile', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final snapshot = await DemoFarmService().read();
+    var crops = <CropProfile>[];
+    ZoneConfiguration? savedZone;
+    const zones = [
+      ZoneConfiguration(
+        id: 1,
+        name: 'Zone 1',
+        cropProfileId: '',
+        areaM2: null,
+        moistureTarget: null,
+        priority: null,
+        enabled: false,
+      ),
+      ZoneConfiguration(
+        id: 2,
+        name: 'Zone 2',
+        cropProfileId: '',
+        areaM2: null,
+        moistureTarget: null,
+        priority: null,
+        enabled: false,
+      ),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, refresh) => SingleChildScrollView(
+              child: ZoneManagementPage(
+                data: snapshot,
+                zones: zones,
+                crops: crops,
+                tank: const TankSettings(
+                  capacityLitres: null,
+                  reserveLitres: null,
+                ),
+                onSaveZone: (value) async => savedZone = value,
+                onSaveCrop: (value) async => refresh(() => crops = [value]),
+                onSaveTank: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final addCrop = find.byTooltip('Add crop and assign it to this zone').first;
+    await tester.ensureVisible(addCrop);
+    await tester.tap(addCrop);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).at(0), 'Tomato');
+    await tester.tap(find.widgetWithText(FilledButton, 'Save crop'));
+    await tester.pumpAndSettle();
+    expect(crops, hasLength(1));
+    expect(crops.single.litresPerM2AtFullDeficit, appDefaultCropDemandK);
+    expect(crops.single.urgency, appDefaultCropUrgency);
+    expect(
+      tester
+          .widget<DropdownButtonFormField<String>>(
+            find.byType(DropdownButtonFormField<String>).first,
+          )
+          .onChanged,
+      isNotNull,
+    );
+    await tester.enterText(find.byType(TextField).first, 'North bed');
+    final saveZone = find.widgetWithText(FilledButton, 'Save zone').first;
+    await tester.ensureVisible(saveZone);
+    await tester.tap(saveZone);
+    await tester.pumpAndSettle();
+    expect(savedZone?.name, 'North bed');
+    expect(savedZone?.cropProfileId, crops.single.id);
   });
 
   testWidgets('demo explains and animates the two-zone system', (tester) async {
@@ -249,7 +351,8 @@ void main() {
 
     for (final label in [
       'Dashboard',
-      'Zones',
+      'Zone management',
+      'Allocation',
       'Live data',
       'Irrigation',
       'Weather',

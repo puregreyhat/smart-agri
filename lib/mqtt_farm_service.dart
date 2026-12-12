@@ -28,6 +28,11 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
     'safeToRun',
     'autoLock1',
     'autoLock2',
+    'allocation1',
+    'allocation2',
+    'allocationStatus',
+    'zone1DeliveredLitres',
+    'zone2DeliveredLitres',
   };
   if (!json.keys.any(fields.contains)) return current;
 
@@ -65,7 +70,15 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
   ]) {
     if (!boolValid(key)) errors.add(key);
   }
-  if (json['mode'] != 'manual' && json['mode'] != 'auto') errors.add('mode');
+  if (json['mode'] != 'manual' &&
+      json['mode'] != 'auto' &&
+      json['mode'] != 'allocation') {
+    errors.add('mode');
+  }
+  if (json.containsKey('allocationStatus') &&
+      json['allocationStatus'] is! String) {
+    errors.add('allocationStatus');
+  }
   if (json['manualMode'] is bool &&
       (json['mode'] == 'manual') != (json['manualMode'] as bool)) {
     errors.add('mode/manualMode mismatch');
@@ -92,6 +105,8 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
           ? true
           : json['mode'] == 'auto'
           ? false
+          : json['mode'] == 'allocation'
+          ? false
           : current.manualMode);
   final temp = _finiteNumber(json['temperature']);
   final humidity = _finiteNumber(json['humidity']);
@@ -114,6 +129,20 @@ FarmSnapshot applyTelemetry(FarmSnapshot current, Map<String, dynamic> json) {
     rainPercent: percentage(json['rainPercent']) ?? current.rainPercent,
     raining: _boolean(json['rainDetected']) ?? current.raining,
     manualMode: manual,
+    allocationMode: json['mode'] == 'allocation',
+    allocationStatus: json['allocationStatus'] is String
+        ? json['allocationStatus'] as String
+        : current.allocationStatus,
+    allocatedLitres1:
+        _finiteNumber(json['allocation1']) ?? current.allocatedLitres1,
+    allocatedLitres2:
+        _finiteNumber(json['allocation2']) ?? current.allocatedLitres2,
+    zone1DeliveredLitres:
+        _finiteNumber(json['zone1DeliveredLitres']) ??
+        current.zone1DeliveredLitres,
+    zone2DeliveredLitres:
+        _finiteNumber(json['zone2DeliveredLitres']) ??
+        current.zone2DeliveredLitres,
     safeToRun: _boolean(json['safeToRun']) ?? current.safeToRun,
     autoLock1: _boolean(json['autoLock1']) ?? current.autoLock1,
     autoLock2: _boolean(json['autoLock2']) ?? current.autoLock2,
@@ -246,15 +275,26 @@ class MqttFarmService implements FarmService {
               .withWillQos(MqttQos.atMostOnce);
         _client.onConnected = _onConnected;
         _client.onDisconnected = _onDisconnected;
+        _client.onSubscribed = (topic) {
+          if (topic == telemetryTopic && !_snapshot.hasTelemetry) {
+            _setConnection(
+              true,
+              'Subscribed to $telemetryTopic; waiting for telemetry',
+            );
+          }
+        };
+        _client.onSubscribeFail = (topic) {
+          if (topic == telemetryTopic) {
+            _subscribed = false;
+            _setConnection(
+              true,
+              'HiveMQ rejected telemetry subscription for $telemetryTopic',
+            );
+          }
+        };
         _client.onAutoReconnect = () =>
             _setConnection(false, 'Reconnecting to HiveMQ');
         _client.onAutoReconnected = _onConnected;
-        _subscription = _client.updates?.listen(
-          _onMessages,
-          onError: (_) {
-            _setConnection(false, 'MQTT message stream error');
-          },
-        );
         _clientCreated = true;
       }
       _setConnection(false, 'Connecting to HiveMQ');
@@ -281,15 +321,45 @@ class MqttFarmService implements FarmService {
   void _onConnected() {
     if (_closed) return;
     _retryTimer?.cancel();
-    _setConnection(true);
+    _listenForMessages();
+    _setConnection(
+      true,
+      _snapshot.hasTelemetry
+          ? null
+          : 'Connected; waiting for telemetry on $telemetryTopic',
+    );
     if (_subscribed) return;
     try {
-      _client.subscribe(telemetryTopic, MqttQos.atLeastOnce);
+      final subscription = _client.subscribe(
+        telemetryTopic,
+        MqttQos.atLeastOnce,
+      );
+      if (subscription == null) {
+        _setConnection(
+          true,
+          'Could not subscribe to telemetry topic $telemetryTopic',
+        );
+        return;
+      }
       _subscribed = true;
     } on Object catch (error) {
-      _setConnection(false, 'Telemetry subscription failed: $error');
-      _scheduleRetry();
+      _setConnection(true, 'Telemetry subscription failed: $error');
     }
+  }
+
+  void _listenForMessages() {
+    if (_subscription != null) return;
+    final updates = _client.updates;
+    if (updates == null) {
+      _setConnection(true, 'MQTT connected but message stream is unavailable');
+      return;
+    }
+    _subscription = updates.listen(
+      _onMessages,
+      onError: (_) {
+        _setConnection(false, 'MQTT message stream error');
+      },
+    );
   }
 
   void _onDisconnected() {
@@ -364,6 +434,9 @@ class MqttFarmService implements FarmService {
 
   @override
   Future<bool> emergencyStop() => _publish(emergencyStopPayload);
+
+  @override
+  Future<bool> runAllocation(String payload) => _publish(payload);
 
   @override
   Future<void> close() async {
