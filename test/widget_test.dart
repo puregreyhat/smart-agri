@@ -357,7 +357,7 @@ void main() {
       'Irrigation',
       'Weather',
       'Analytics',
-      'Crop profiles',
+      'Crop health',
       'Alerts',
       'Settings',
     ]) {

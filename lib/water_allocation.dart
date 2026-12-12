@@ -189,6 +189,38 @@ class AllocationPlan {
 
 double clamp01(double value) => value.clamp(0.0, 1.0).toDouble();
 
+double temperatureAdjustmentFactor(TankSettings tank, double temperatureC) =>
+    (1 +
+            tank.temperatureCoefficient *
+                (temperatureC - tank.referenceTemperatureC))
+        .clamp(tank.minimumTemperatureFactor, tank.maximumTemperatureFactor)
+        .toDouble();
+
+double? estimateZoneWaterDemand({
+  required ZoneConfiguration zone,
+  required CropProfile? crop,
+  required double? currentMoisture,
+  required double? temperatureC,
+  required TankSettings tank,
+}) {
+  if (!zone.enabled ||
+      crop == null ||
+      zone.areaM2 == null ||
+      zone.areaM2! <= 0 ||
+      zone.moistureTarget == null ||
+      currentMoisture == null ||
+      temperatureC == null ||
+      !temperatureC.isFinite) {
+    return null;
+  }
+  final deficit = math.max(0.0, zone.moistureTarget! - currentMoisture);
+  return crop.effectiveK *
+      zone.areaM2! *
+      deficit /
+      100 *
+      temperatureAdjustmentFactor(tank, temperatureC);
+}
+
 AllocationPlan calculateAllocation({
   required List<AllocationZoneInput> zones,
   required TankSettings tank,
@@ -264,12 +296,7 @@ AllocationPlan calculateAllocation({
     );
   }
 
-  final factor =
-      (1 +
-              tank.temperatureCoefficient *
-                  (temperatureC - tank.referenceTemperatureC))
-          .clamp(tank.minimumTemperatureFactor, tank.maximumTemperatureFactor)
-          .toDouble();
+  final factor = temperatureAdjustmentFactor(tank, temperatureC);
   final calculated =
       <({AllocationZoneInput input, double demand, double score})>[];
   for (final input in zones) {
@@ -302,7 +329,13 @@ AllocationPlan calculateAllocation({
       );
     }
     final deficit = math.max(0.0, c.moistureTarget! - input.currentMoisture!);
-    final demand = crop.effectiveK * c.areaM2! * deficit / 100 * factor;
+    final demand = estimateZoneWaterDemand(
+      zone: c,
+      crop: crop,
+      currentMoisture: input.currentMoisture,
+      temperatureC: temperatureC,
+      tank: tank,
+    )!;
     final useUrgency = demand <= 0
         ? 0.0
         : clamp01(1 - input.previousWaterLitres / demand);

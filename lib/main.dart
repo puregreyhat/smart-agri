@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'demo_page.dart';
 import 'allocation_pages.dart';
+import 'disease_risk.dart';
 import 'farm_data.dart';
 import 'farm_history.dart';
 import 'mqtt_farm_service.dart';
@@ -71,7 +72,7 @@ enum AppPage {
   irrigation('Irrigation', Icons.water_drop_rounded),
   weather('Weather', Icons.cloud_rounded),
   analytics('Analytics', Icons.bar_chart_rounded),
-  crops('Crop profiles', Icons.eco_rounded),
+  crops('Crop health', Icons.eco_rounded),
   alerts('Alerts', Icons.notifications_rounded),
   settings('Settings', Icons.settings_rounded);
 
@@ -835,7 +836,14 @@ class _FarmShellState extends State<FarmShell> {
       historyAvailable: historyAvailable,
       historyStore: historyStore,
     ),
-    AppPage.crops => CropsPage(data: snapshot),
+    AppPage.crops => CropsPage(
+      data: snapshot,
+      zones: zoneConfigurations,
+      crops: cropProfiles,
+      tank: tankSettings,
+      weather: localWeather,
+      stale: stale,
+    ),
     AppPage.alerts => AlertsPage(
       data: snapshot,
       events: events,
@@ -2276,78 +2284,345 @@ class _AnalyticsPageState extends State<AnalyticsPage> {
 }
 
 class CropsPage extends StatelessWidget {
-  const CropsPage({super.key, required this.data});
+  const CropsPage({
+    super.key,
+    required this.data,
+    required this.zones,
+    required this.crops,
+    required this.tank,
+    required this.weather,
+    required this.stale,
+  });
+
   final FarmSnapshot data;
+  final List<ZoneConfiguration> zones;
+  final List<CropProfile> crops;
+  final TankSettings tank;
+  final LocalWeather? weather;
+  final bool stale;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      const PageHeading(
-        title: 'Crop profiles',
-        subtitle: 'Targets used by the irrigation recommendation.',
-      ),
-      const SizedBox(height: 20),
-      ResponsiveGrid(
-        columns: MediaQuery.sizeOf(context).width >= 800 ? 2 : 1,
-        children: data.zones
-            .map(
-              (zone) => AppCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        CircleAvatar(
-                          radius: 24,
-                          backgroundColor: Color(zone.colorValue)
-                              .withValues(alpha: .12),
-                          child: Icon(
-                            Icons.eco_rounded,
-                            color: Color(zone.colorValue),
-                          ),
+  Widget build(BuildContext context) {
+    final espTemperatureCurrent =
+        _fieldCurrent(data, 'temperature') && !data.dhtError && !stale;
+    final espHumidityCurrent =
+        _fieldCurrent(data, 'humidity') && !data.dhtError && !stale;
+    final weatherCurrent =
+        weather != null &&
+        DateTime.now().difference(weather!.updatedAt) <
+            const Duration(hours: 4);
+    final temperature = espTemperatureCurrent
+        ? data.temperature
+        : weatherCurrent
+        ? weather!.temperature
+        : null;
+    final humidity = espHumidityCurrent
+        ? data.humidity
+        : weatherCurrent
+        ? weather!.humidity.toDouble()
+        : null;
+    final weatherRainChance = weatherCurrent ? weather!.rainProbability : null;
+    final waterPercent = _fieldCurrent(data, 'waterLevel') && !stale
+        ? data.tankLevel.toDouble()
+        : null;
+    final availableLitres = tank.capacityLitres != null && waterPercent != null
+        ? tank.capacityLitres! * waterPercent / 100
+        : null;
+    final usableLitres = availableLitres == null || tank.reserveLitres == null
+        ? null
+        : (availableLitres - tank.reserveLitres!)
+              .clamp(0, double.infinity)
+              .toDouble();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const PageHeading(
+          title: 'Crop health',
+          subtitle:
+              'Weather-based disease risk guidance for configured crop zones.',
+        ),
+        const SizedBox(height: 18),
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.location_on_outlined,
+                    color: Color(0xFF087A55),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      weatherCurrent
+                          ? '${weather!.location}${weather!.region.isEmpty ? '' : ', ${weather!.region}'} · ${weather!.condition}'
+                          : 'Local weather unavailable or out of date',
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 18,
+                runSpacing: 8,
+                children: [
+                  Text(
+                    'Temperature (${espTemperatureCurrent
+                        ? 'ESP32'
+                        : weatherCurrent
+                        ? 'weather'
+                        : '—'}): ${temperature == null ? '—' : '${temperature.toStringAsFixed(1)} °C'}',
+                  ),
+                  Text(
+                    'Humidity (${espHumidityCurrent
+                        ? 'ESP32'
+                        : weatherCurrent
+                        ? 'weather'
+                        : '—'}): ${humidity == null ? '—' : '${humidity.round()}%'}',
+                  ),
+                  Text(
+                    'Rain chance: ${weatherRainChance == null ? '—' : '$weatherRainChance%'}',
+                  ),
+                  Text(
+                    'Tank usable: ${usableLitres == null ? 'configure tank' : '${usableLitres.toStringAsFixed(1)} L'}',
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Weather: Open-Meteo (CC BY 4.0). Risk is an environmental advisory, not a diagnosis; check plants for symptoms.',
+                style: TextStyle(color: Color(0xFF64756F), height: 1.35),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (zones.where((zone) => zone.enabled).isEmpty)
+          const InfoBanner(
+            icon: Icons.eco_outlined,
+            title: 'No crop zones enabled',
+            text: 'Enable and configure a crop zone in Zone management to see its health guidance.',
+          ),
+        ResponsiveGrid(
+          columns: MediaQuery.sizeOf(context).width >= 900 ? 2 : 1,
+          children: zones.map((zone) {
+            final crop = crops
+                .where((item) => item.id == zone.cropProfileId)
+                .firstOrNull;
+            final hasSoil =
+                !stale &&
+                _fieldCurrent(
+                  data,
+                  zone.id == 1 ? 'soilMoisture1' : 'soilMoisture2',
+                );
+            final moisture = hasSoil && zone.id <= data.zones.length
+                ? data.zones[zone.id - 1].moisture.toDouble()
+                : null;
+            final demand = estimateZoneWaterDemand(
+              zone: zone,
+              crop: crop,
+              currentMoisture: moisture,
+              temperatureC: temperature,
+              tank: tank,
+            );
+            final rainDetected = _fieldCurrent(data, 'rainDetected') && !stale
+                ? data.raining
+                : weatherCurrent && weather!.precipitation > 0
+                ? true
+                : null;
+            final assessments = crop == null
+                ? const <DiseaseRiskAssessment>[]
+                : assessCropDiseaseRisk(
+                    cropName: crop.name,
+                    context: CropHealthContext(
+                      temperatureC: temperature,
+                      humidityPercent: humidity,
+                      currentMoisturePercent: moisture,
+                      targetMoisturePercent: zone.moistureTarget,
+                      rainDetected: rainDetected,
+                      rainProbabilityPercent: weatherRainChance,
+                      waterLevelPercent: waterPercent,
+                      usableWaterLitres: usableLitres,
+                      estimatedDemandLitres: demand,
+                      hourlyForecast: weatherCurrent
+                          ? weather!.hourlyForecast
+                          : const [],
+                      telemetryCurrent: temperature != null && humidity != null,
+                    ),
+                  );
+
+            return AppCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const CircleAvatar(
+                        backgroundColor: Color(0xFFE4F4EC),
+                        child: Icon(
+                          Icons.eco_rounded,
+                          color: Color(0xFF087A55),
                         ),
-                        const SizedBox(width: 14),
-                        Column(
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              zone.crop,
+                              zone.name,
                               style: const TextStyle(
-                                fontSize: 21,
+                                fontSize: 19,
                                 fontWeight: FontWeight.w800,
                               ),
                             ),
                             Text(
-                              zone.name,
+                              crop?.name ?? 'Crop not configured',
                               style: const TextStyle(color: Color(0xFF667870)),
                             ),
                           ],
                         ),
+                      ),
+                      StatusPill(
+                        label: zone.enabled ? 'Enabled' : 'Disabled',
+                        color: zone.enabled
+                            ? const Color(0xFF087A55)
+                            : Colors.grey,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  DetailRow(
+                    label: 'Sensor / pump',
+                    value: 'Sensor ${zone.id} / Pump ${zone.id}',
+                  ),
+                  DetailRow(
+                    label: 'Current soil moisture',
+                    value: moisture == null
+                        ? (stale ? 'Stale reading' : 'Waiting for reading')
+                        : '${moisture.round()}%',
+                  ),
+                  DetailRow(
+                    label: 'Selected moisture target',
+                    value: zone.moistureTarget == null
+                        ? 'Not set'
+                        : '${zone.moistureTarget!.round()}%',
+                  ),
+                  DetailRow(
+                    label: 'Estimated water demand',
+                    value: demand == null
+                        ? 'Need live readings and zone settings'
+                        : '${demand.toStringAsFixed(1)} L (estimate)',
+                  ),
+                  if (!zone.enabled) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'This zone is disabled; no disease-risk estimate is shown.',
+                    ),
+                  ] else if (crop == null) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Assign a crop profile to this zone to view crop-specific guidance.',
+                    ),
+                  ] else if (assessments.isEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'No free-source disease-risk rule is configured for ${crop.name}. This crop is not scored.',
+                    ),
+                  ] else ...[
+                    const Divider(height: 24),
+                    for (final risk in assessments) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              risk.diseaseName,
+                              style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          StatusPill(
+                            label: diseaseRiskLabel(risk.level),
+                            color: _diseaseRiskColor(risk.level),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        risk.scientificName,
+                        style: const TextStyle(
+                          color: Color(0xFF667870),
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(risk.summary),
+                      if (risk.favorableForecastHours > 0)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            '${risk.favorableForecastHours} favorable weather hours in the next 24 hours.',
+                          ),
+                        ),
+                      if (risk.factors.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        for (final factor in risk.factors)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text('•  '),
+                                Expanded(
+                                  child: Text(
+                                    factor,
+                                    style: const TextStyle(
+                                      color: Color(0xFF52635D),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                       ],
-                    ),
-                    const SizedBox(height: 22),
-                    DetailRow(
-                      label: 'Automatic start threshold',
-                      value: 'Below ${zone.target}%',
-                    ),
-                    const DetailRow(
-                      label: 'Automatic stop threshold',
-                      value: 'At or above 60%',
-                    ),
-                    DetailRow(
-                      label: 'Current moisture',
-                      value: zone.live ? '${zone.moisture}%' : 'No reading',
-                    ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Rule source: ${risk.sourceName}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF64756F),
+                        ),
+                      ),
+                      SelectableText(
+                        risk.sourceUrl,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF087A55),
+                        ),
+                      ),
+                    ],
                   ],
-                ),
+                ],
               ),
-            )
-            .toList(),
-      ),
-    ],
-  );
+            );
+          }).toList(),
+        ),
+      ],
+    );
+  }
 }
+
+Color _diseaseRiskColor(DiseaseRiskLevel level) => switch (level) {
+  DiseaseRiskLevel.low => const Color(0xFF087A55),
+  DiseaseRiskLevel.watch => const Color(0xFFB87900),
+  DiseaseRiskLevel.elevated => const Color(0xFFCC5C00),
+  DiseaseRiskLevel.high => const Color(0xFFB3261E),
+  DiseaseRiskLevel.unavailable => Colors.grey,
+};
 
 class AlertsPage extends StatelessWidget {
   const AlertsPage({

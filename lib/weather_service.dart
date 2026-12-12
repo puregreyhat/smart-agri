@@ -3,6 +3,22 @@ import 'dart:convert';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 
+class HourlyWeather {
+  const HourlyWeather({
+    required this.time,
+    required this.temperature,
+    required this.humidity,
+    required this.precipitationMm,
+    required this.precipitationProbability,
+  });
+
+  final DateTime? time;
+  final double? temperature;
+  final int? humidity;
+  final double? precipitationMm;
+  final int? precipitationProbability;
+}
+
 class LocalWeather {
   const LocalWeather({
     required this.location,
@@ -17,6 +33,7 @@ class LocalWeather {
     required this.rainProbability,
     required this.weatherCode,
     required this.updatedAt,
+    this.hourlyForecast = const [],
   });
 
   final String location;
@@ -31,6 +48,7 @@ class LocalWeather {
   final int rainProbability;
   final int weatherCode;
   final DateTime updatedAt;
+  final List<HourlyWeather> hourlyForecast;
 
   String get condition => switch (weatherCode) {
     0 => 'Clear sky',
@@ -94,7 +112,9 @@ class WeatherLocationService {
             'current':
                 'temperature_2m,relative_humidity_2m,apparent_temperature,'
                 'precipitation,weather_code,wind_speed_10m',
-            'hourly': 'precipitation_probability',
+            'hourly':
+                'temperature_2m,relative_humidity_2m,precipitation,'
+                'precipitation_probability',
             'forecast_hours': '24',
             'timezone': 'auto',
           }),
@@ -151,6 +171,40 @@ LocalWeather parseLocalWeather(
       if (probability > rainProbability) rainProbability = probability.round();
     }
   }
+  final times = hourly['time'];
+  final temperatures = hourly['temperature_2m'];
+  final humidities = hourly['relative_humidity_2m'];
+  final precipitation = hourly['precipitation'];
+  final forecast = <HourlyWeather>[];
+  if (times is List) {
+    for (var i = 0; i < times.length; i++) {
+      DateTime? time;
+      if (times[i] is String) time = DateTime.tryParse(times[i] as String);
+      forecast.add(
+        HourlyWeather(
+          time: time,
+          temperature: _optionalNumber(
+            temperatures is List && i < temperatures.length
+                ? temperatures[i]
+                : null,
+          ),
+          humidity: _optionalNumber(
+            humidities is List && i < humidities.length ? humidities[i] : null,
+          )?.round(),
+          precipitationMm: _optionalNumber(
+            precipitation is List && i < precipitation.length
+                ? precipitation[i]
+                : null,
+          ),
+          precipitationProbability: _optionalNumber(
+            probabilities is List && i < probabilities.length
+                ? probabilities[i]
+                : null,
+          )?.round(),
+        ),
+      );
+    }
+  }
 
   final locality = _text(placeJson['locality']);
   final city = _text(placeJson['city']);
@@ -174,7 +228,13 @@ LocalWeather parseLocalWeather(
     rainProbability: rainProbability.clamp(0, 100),
     weatherCode: _number(current['weather_code']).round(),
     updatedAt: DateTime.now(),
+    hourlyForecast: forecast,
   );
+}
+
+double? _optionalNumber(Object? value) {
+  if (value is num && value.isFinite) return value.toDouble();
+  return null;
 }
 
 double _number(Object? value) {
